@@ -133,6 +133,8 @@ test("节点展开状态跨视图与重启保留，层级设置按当前层数�
   await page.locator(`[data-node="${r.id}"]`).getByLabel("展开子任务").click();
   await expect(page.locator(`[data-node="${b.id}"]`)).toBeVisible();
   await page.getByLabel("展开层级", { exact: true }).click();
+  await expect(page.locator(`[data-node="${b.id}"]`)).toBeVisible();
+  await page.getByRole("button", { name: "恢复默认层级" }).click();
   await expect(page.locator(`[data-node="${b.id}"]`)).toHaveCount(0);
   await expect(page.locator(`[data-node="${a.id}"]`)).toBeVisible();
   await page.reload();
@@ -291,4 +293,47 @@ test("本机日历设置可选择来源、保存与停止显示", async ({ page 
     settings.getByRole("button", { name: "停止显示", exact: true }),
   ).toHaveCount(0);
   expect(selected).toEqual([]);
+});
+
+test("搜索展开命中分支，清空后恢复，子任务支持切换时间继承", async ({
+  page,
+  request,
+}) => {
+  await call(request, "Settings", {
+    expandDepth: "1",
+    animation: "true",
+    dayFilterTags: "[]",
+  });
+  const r = await root(request, "出行安排"),
+    a = await child(request, r, "交通"),
+    b = await child(request, a, "购买高铁票");
+  await child(request, r, "住宿");
+  await page.goto("/?preview=1");
+  const search = page.getByLabel("搜索当前视图");
+  await search.fill("高铁");
+  await expect(page.locator(".task-title mark")).toHaveText("高铁");
+  await expect(
+    page.getByRole("button", { name: "住宿", exact: true }),
+  ).toHaveCount(0);
+  await search.press("Escape");
+  await expect(page.locator(`[data-node="${b.id}"]`)).toHaveCount(0);
+  await page.locator(`[data-node="${r.id}"] .tree-toggle`).click();
+  const branch = page.locator(`[data-node="${a.id}"]`);
+  await branch.hover();
+  await branch.getByLabel("调整时间或父任务", { exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "调整任务时间" });
+  await expect(dialog.getByLabel("跟随父任务时间")).toBeChecked();
+  await dialog.getByLabel("跟随父任务时间").uncheck();
+  await dialog.getByLabel("结束时间", { exact: true }).fill("");
+  await dialog.getByText("确认调整").click();
+  await expect(dialog).toHaveCount(0);
+  const tree = await call(request, "ReadTree", r.id);
+  expect(tree.find((n: any) => n.id === a.id)).toMatchObject({
+    followParent: false,
+    plannedEnd: null,
+  });
+  expect(tree.find((n: any) => n.id === b.id)).toMatchObject({
+    followParent: true,
+    plannedEnd: null,
+  });
 });

@@ -3,7 +3,7 @@ package todo
 func (e *Engine) TaskExpansion() (map[string]bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	rows, err := e.db.Query("SELECT task_id,expanded FROM task_expansion")
+	rows, err := e.db.Query("SELECT logical_id,expanded FROM task_logical_expansion")
 	if err != nil {
 		return nil, err
 	}
@@ -31,9 +31,17 @@ func (e *Engine) SaveTaskExpansion(states map[string]bool) error {
 	}
 	defer tx.Rollback()
 	for id, expanded := range states {
-		if _, err = tx.Exec("INSERT INTO task_expansion(task_id,expanded) SELECT id,? FROM tasks WHERE id=? ON CONFLICT(task_id) DO UPDATE SET expanded=excluded.expanded", expanded, id); err != nil {
+		_, _, key := parseOccurrence(id)
+		if key == "" {
+			key = id
+		}
+		if _, err = tx.Exec("INSERT INTO task_logical_expansion(logical_id,expanded) VALUES(coalesce((SELECT logical_id FROM tasks WHERE id=?),?),?) ON CONFLICT(logical_id) DO UPDATE SET expanded=excluded.expanded", id, key, expanded); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	err = tx.Commit()
+	if err == nil {
+		e.signal()
+	}
+	return err
 }

@@ -104,7 +104,7 @@ func (e *Engine) openDB() error {
 		}
 	} else {
 		var version int
-		if er := db.QueryRow("SELECT max(version) FROM schema_migrations").Scan(&version); er != nil || version < 1 || version > 4 {
+		if er := db.QueryRow("SELECT max(version) FROM schema_migrations").Scan(&version); er != nil || version < 1 || version > 5 {
 			db.Close()
 			return fail("SCHEMA_ERROR", "数据库版本不受当前版本支持，请保留原文件")
 		}
@@ -121,19 +121,32 @@ func (e *Engine) openDB() error {
 		db.Close()
 		return err
 	}
-	data, _ := migrations.ReadFile("migrations/002_interaction_calendar.sql")
-	checksum := fmt.Sprintf("%x", sha256.Sum256(data))
-	if version == 1 {
-		if n != 0 {
-			backupDir := filepath.Join(e.Dir, "backups")
-			if err = os.MkdirAll(backupDir, 0700); err != nil {
+	// Back up the original file once, even when skipping several releases.
+	files := []string{"002_interaction_calendar.sql", "003_workspace.sql", "004_tag_colors.sql", "005_task_plans.sql"}
+	for i, name := range files {
+		v := i + 2
+		data, er := migrations.ReadFile("migrations/" + name)
+		if er != nil {
+			db.Close()
+			return er
+		}
+		checksum := fmt.Sprintf("%x", sha256.Sum256(data))
+		if v <= version {
+			var actual string
+			if er = db.QueryRow("SELECT checksum FROM schema_migrations WHERE version=?", v).Scan(&actual); er != nil || actual != checksum {
 				db.Close()
-				return err
+				return fail("SCHEMA_ERROR", "迁移校验不匹配，请保留数据库")
 			}
-			path := filepath.Join(backupDir, "pre-schema-v2-"+e.now().UTC().Format("20060102T150405.000000000")+".db")
-			if _, err = db.Exec("VACUUM INTO ?", path); err != nil {
+			continue
+		}
+		if n != 0 && v == version+1 {
+			dir := filepath.Join(e.Dir, "backups")
+			if er = os.MkdirAll(dir, 0700); er == nil {
+				_, er = db.Exec("VACUUM INTO ?", filepath.Join(dir, fmt.Sprintf("pre-schema-v%d-%s.db", v, e.now().UTC().Format("20060102T150405.000000000"))))
+			}
+			if er != nil {
 				db.Close()
-				return fmt.Errorf("升级前备份失败：%w", err)
+				return fmt.Errorf("升级前备份失败：%w", er)
 			}
 		}
 		tx, er := db.Begin()
@@ -142,7 +155,7 @@ func (e *Engine) openDB() error {
 			return er
 		}
 		if _, er = tx.Exec(string(data)); er == nil {
-			_, er = tx.Exec("INSERT INTO schema_migrations VALUES(2,?,?)", checksum, e.now().UnixMilli())
+			_, er = tx.Exec("INSERT INTO schema_migrations VALUES(?,?,?)", v, checksum, e.now().UnixMilli())
 		}
 		if er != nil {
 			tx.Rollback()
@@ -152,99 +165,6 @@ func (e *Engine) openDB() error {
 		if er = tx.Commit(); er != nil {
 			db.Close()
 			return er
-		}
-	} else {
-		var actual string
-		if er := db.QueryRow("SELECT checksum FROM schema_migrations WHERE version=2").Scan(&actual); er != nil || actual != checksum {
-			db.Close()
-			return fail("SCHEMA_ERROR", "迁移校验不匹配，请保留数据库")
-		}
-	}
-	// Schema 3 keeps every task in the existing table and adds local tags/notes.
-	var v3 int
-	if err = db.QueryRow("SELECT count(*) FROM schema_migrations WHERE version=3").Scan(&v3); err != nil {
-		db.Close()
-		return err
-	}
-	data3, _ := migrations.ReadFile("migrations/003_workspace.sql")
-	hash3 := fmt.Sprintf("%x", sha256.Sum256(data3))
-	if v3 == 0 {
-		if n != 0 {
-			dir := filepath.Join(e.Dir, "backups")
-			if err = os.MkdirAll(dir, 0700); err != nil {
-				db.Close()
-				return err
-			}
-			if _, err = db.Exec("VACUUM INTO ?", filepath.Join(dir, "pre-schema-v3-"+e.now().UTC().Format("20060102T150405.000000000")+".db")); err != nil {
-				db.Close()
-				return err
-			}
-		}
-		tx, er := db.Begin()
-		if er != nil {
-			db.Close()
-			return er
-		}
-		if _, er = tx.Exec(string(data3)); er == nil {
-			_, er = tx.Exec("INSERT INTO schema_migrations VALUES(3,?,?)", hash3, e.now().UnixMilli())
-		}
-		if er != nil {
-			tx.Rollback()
-			db.Close()
-			return er
-		}
-		if er = tx.Commit(); er != nil {
-			db.Close()
-			return er
-		}
-	} else {
-		var actual string
-		if er := db.QueryRow("SELECT checksum FROM schema_migrations WHERE version=3").Scan(&actual); er != nil || actual != hash3 {
-			db.Close()
-			return fail("SCHEMA_ERROR", "迁移校验不匹配")
-		}
-	}
-	data4, _ := migrations.ReadFile("migrations/004_tag_colors.sql")
-	hash4 := fmt.Sprintf("%x", sha256.Sum256(data4))
-	var v4 int
-	if err = db.QueryRow("SELECT count(*) FROM schema_migrations WHERE version=4").Scan(&v4); err != nil {
-		db.Close()
-		return err
-	}
-	if v4 == 0 {
-		if n != 0 {
-			dir := filepath.Join(e.Dir, "backups")
-			if err = os.MkdirAll(dir, 0700); err != nil {
-				db.Close()
-				return err
-			}
-			if _, err = db.Exec("VACUUM INTO ?", filepath.Join(dir, "pre-schema-v4-"+e.now().UTC().Format("20060102T150405.000000000")+".db")); err != nil {
-				db.Close()
-				return err
-			}
-		}
-		tx, er := db.Begin()
-		if er != nil {
-			db.Close()
-			return er
-		}
-		if _, er = tx.Exec(string(data4)); er == nil {
-			_, er = tx.Exec("INSERT INTO schema_migrations VALUES(4,?,?)", hash4, e.now().UnixMilli())
-		}
-		if er != nil {
-			tx.Rollback()
-			db.Close()
-			return er
-		}
-		if er = tx.Commit(); er != nil {
-			db.Close()
-			return er
-		}
-	} else {
-		var actual string
-		if er := db.QueryRow("SELECT checksum FROM schema_migrations WHERE version=4").Scan(&actual); er != nil || actual != hash4 {
-			db.Close()
-			return fail("SCHEMA_ERROR", "迁移校验不匹配")
 		}
 	}
 	e.db = db
@@ -278,11 +198,11 @@ func (e *Engine) signal() {
 
 type scanner interface{ Scan(...any) error }
 
-const columns = "id,parent_id,root_id,title,description,planned_date,original_planned_date,status,color,sort_order,completed_at,auto_postpone_policy,series_id,rule_id,occurrence_date,is_exception,remind_at,reminder_local_time,reminder_timezone,reminder_generation,version,created_at,updated_at,starts_at,ends_at,tags_json"
+const columns = "id,parent_id,root_id,title,description,planned_date,original_planned_date,status,color,sort_order,completed_at,auto_postpone_policy,series_id,rule_id,occurrence_date,is_exception,remind_at,reminder_local_time,reminder_timezone,reminder_generation,version,created_at,updated_at,starts_at,ends_at,tags_json,logical_id,planned_end,extended_until,follow_parent"
 
 func scanTask(s scanner) (t Task, err error) {
 	var tags string
-	err = s.Scan(&t.ID, &t.ParentID, &t.RootID, &t.Title, &t.Description, &t.Date, &t.OriginalDate, &t.Status, &t.Color, &t.Order, &t.CompletedAt, &t.Postpone, &t.SeriesID, &t.RuleID, &t.OccurrenceDate, &t.Exception, &t.RemindAt, &t.ReminderTime, &t.ReminderZone, &t.ReminderGeneration, &t.Version, &t.CreatedAt, &t.UpdatedAt, &t.StartAt, &t.EndAt, &tags)
+	err = s.Scan(&t.ID, &t.ParentID, &t.RootID, &t.Title, &t.Description, &t.Date, &t.OriginalDate, &t.Status, &t.Color, &t.Order, &t.CompletedAt, &t.Postpone, &t.SeriesID, &t.RuleID, &t.OccurrenceDate, &t.Exception, &t.RemindAt, &t.ReminderTime, &t.ReminderZone, &t.ReminderGeneration, &t.Version, &t.CreatedAt, &t.UpdatedAt, &t.StartAt, &t.EndAt, &tags, &t.LogicalID, &t.PlannedEnd, &t.ExtendedUntil, &t.FollowParent)
 	if err == nil {
 		err = json.Unmarshal([]byte(tags), &t.TagIDs)
 	}
@@ -301,11 +221,12 @@ func readTasks(rows *sql.Rows) ([]Task, error) {
 	return out, rows.Err()
 }
 func putTask(tx *sql.Tx, t Task) error {
+	initPlan(&t)
 	parts := strings.Split(columns, ",")
 	updates := []string{}
 	for _, k := range parts[1:] {
 		if k == "updated_at" {
-			updates = append(updates, "updated_at=CASE WHEN tasks.title IS NOT excluded.title OR COALESCE(tasks.description,'')<>COALESCE(excluded.description,'') OR tasks.starts_at IS NOT excluded.starts_at OR tasks.ends_at IS NOT excluded.ends_at OR tasks.tags_json IS NOT excluded.tags_json OR tasks.remind_at IS NOT excluded.remind_at THEN excluded.updated_at ELSE tasks.updated_at END")
+			updates = append(updates, "updated_at=CASE WHEN tasks.title IS NOT excluded.title OR COALESCE(tasks.description,'')<>COALESCE(excluded.description,'') OR tasks.starts_at IS NOT excluded.starts_at OR tasks.planned_end IS NOT excluded.planned_end OR tasks.follow_parent IS NOT excluded.follow_parent OR tasks.auto_postpone_policy IS NOT excluded.auto_postpone_policy OR tasks.tags_json IS NOT excluded.tags_json OR tasks.remind_at IS NOT excluded.remind_at THEN excluded.updated_at ELSE tasks.updated_at END")
 		} else if k != "created_at" {
 			updates = append(updates, k+"=excluded."+k)
 		}
@@ -317,7 +238,7 @@ func putTask(tx *sql.Tx, t Task) error {
 		t.TagIDs = []string{}
 	}
 	tagJSON, _ := json.Marshal(t.TagIDs)
-	_, err := tx.Exec("INSERT INTO tasks("+columns+") VALUES("+strings.TrimSuffix(strings.Repeat("?,", len(parts)), ",")+") ON CONFLICT(id) DO UPDATE SET "+strings.Join(updates, ","), t.ID, t.ParentID, t.RootID, t.Title, t.Description, t.Date, t.OriginalDate, t.Status, t.Color, t.Order, t.CompletedAt, t.Postpone, t.SeriesID, t.RuleID, t.OccurrenceDate, t.Exception, t.RemindAt, t.ReminderTime, t.ReminderZone, t.ReminderGeneration, t.Version, t.CreatedAt, t.UpdatedAt, t.StartAt, t.EndAt, string(tagJSON))
+	_, err := tx.Exec("INSERT INTO tasks("+columns+") VALUES("+strings.TrimSuffix(strings.Repeat("?,", len(parts)), ",")+") ON CONFLICT(id) DO UPDATE SET "+strings.Join(updates, ","), t.ID, t.ParentID, t.RootID, t.Title, t.Description, t.Date, t.OriginalDate, t.Status, t.Color, t.Order, t.CompletedAt, t.Postpone, t.SeriesID, t.RuleID, t.OccurrenceDate, t.Exception, t.RemindAt, t.ReminderTime, t.ReminderZone, t.ReminderGeneration, t.Version, t.CreatedAt, t.UpdatedAt, t.StartAt, t.EndAt, string(tagJSON), t.LogicalID, t.PlannedEnd, t.ExtendedUntil, t.FollowParent)
 	return err
 }
 func treeTx(tx *sql.Tx, id string) (map[string]Task, error) {
@@ -461,8 +382,13 @@ func (e *Engine) Query(q Query) (Snapshot, error) {
 		if end.Sub(start) > 366*24*time.Hour {
 			return Snapshot{}, fail("VALIDATION_ERROR", "日期范围最多 366 天")
 		}
-		if err := e.EnsureThrough(q.End); err != nil {
-			return Snapshot{}, err
+		e.mu.Lock()
+		legacy := !e.periodModel
+		e.mu.Unlock()
+		if legacy {
+			if err := e.EnsureThrough(q.End); err != nil {
+				return Snapshot{}, err
+			}
 		}
 	}
 	e.mu.Lock()
@@ -471,7 +397,7 @@ func (e *Engine) Query(q Query) (Snapshot, error) {
 	where := "parent_id IS NULL AND status<>'skipped'"
 	activeSeries := "1=1"
 	if e.periodModel {
-		activeSeries = "NOT EXISTS (SELECT 1 FROM repeat_series s WHERE s.id=tasks.series_id AND s.stopped_from IS NOT NULL)"
+		activeSeries = "NOT EXISTS (SELECT 1 FROM repeat_series s WHERE s.id=tasks.series_id AND s.stopped_from<=? AND NOT (tasks.is_exception=1 AND tasks.planned_date>s.stopped_from))"
 	}
 	args := []any{}
 	switch q.View {
@@ -494,6 +420,10 @@ func (e *Engine) Query(q Query) (Snapshot, error) {
 		q.Limit = 10000
 	}
 	rootSQL := "SELECT id FROM tasks WHERE " + where + " ORDER BY planned_date IS NULL,planned_date,sort_order,id LIMIT ?"
+	if e.periodModel && (q.View == "all" || q.View == "pending") {
+		rootSQL = "SELECT id FROM (SELECT id,planned_date,sort_order,row_number() OVER (PARTITION BY coalesce(series_id,id) ORDER BY abs(julianday(planned_date)-julianday(?)),planned_date DESC,id) rn FROM tasks WHERE " + where + ") WHERE rn=1 ORDER BY planned_date IS NULL,planned_date,sort_order,id LIMIT ?"
+		args = append(args, result.Today, result.Today)
+	}
 	args = append(args, q.Limit+1)
 	rows, err := e.db.Query(rootSQL, args...)
 	if err != nil {
@@ -526,37 +456,23 @@ func (e *Engine) Query(q Query) (Snapshot, error) {
 		}
 	}
 	if e.periodModel {
-		byID := map[string]Task{}
-		for _, t := range result.Tasks {
-			byID[t.ID] = t
+		if q.View == "day" || q.View == "month" {
+			extra, truncated, er := e.projectRange(q.Date, q.End, q.Limit-len(ids))
+			if er != nil {
+				return result, er
+			}
+			result.Tasks = append(result.Tasks, extra...)
+			result.Truncated = result.Truncated || truncated
 		}
-		var eligible func(Task, map[string]bool) bool
-		eligible = func(t Task, seen map[string]bool) bool {
-			if seen[t.ID] {
-				return false
-			}
-			seen[t.ID] = true
-			r := byID[t.RootID]
-			if t.Status != "completed" && !(r.Exception && val(r.Date) != val(r.OccurrenceDate)) && !activeOnDay(t, val(r.Date), e.location()) {
-				return false
-			}
-			if t.ParentID == nil {
-				return true
-			}
-			p, ok := byID[*t.ParentID]
-			return ok && eligible(p, seen)
-		}
-		visible := []Task{}
-		for _, t := range result.Tasks {
-			if eligible(t, map[string]bool{}) {
-				visible = append(visible, t)
-			}
-		}
-		result.Tasks = visible
+		result.Tasks = visibleTasks(result.Tasks, e.location())
 	}
-	for k, sqlq := range map[string]string{"inbox": "SELECT count(*) FROM tasks WHERE parent_id IS NULL AND status='pending' AND planned_date IS NULL", "pending": "SELECT count(*) FROM tasks WHERE parent_id IS NULL AND status='pending' AND " + activeSeries, "today": "SELECT count(*) FROM tasks WHERE parent_id IS NULL AND status='pending' AND planned_date=?"} {
+	pendingCount := "count(*)"
+	if e.periodModel {
+		pendingCount = "count(DISTINCT coalesce(series_id,id))"
+	}
+	for k, sqlq := range map[string]string{"inbox": "SELECT count(*) FROM tasks WHERE parent_id IS NULL AND status='pending' AND planned_date IS NULL", "pending": "SELECT " + pendingCount + " FROM tasks WHERE parent_id IS NULL AND status='pending' AND " + activeSeries, "today": "SELECT count(*) FROM tasks WHERE parent_id IS NULL AND status='pending' AND planned_date=?"} {
 		var n int
-		if k == "today" {
+		if k == "today" || k == "pending" && e.periodModel {
 			err = e.db.QueryRow(sqlq, result.Today).Scan(&n)
 		} else {
 			err = e.db.QueryRow(sqlq).Scan(&n)
@@ -597,6 +513,9 @@ func (e *Engine) mutate(c Command, op string, fn func(map[string]Task, int64) er
 			return nil, er
 		}
 	}
+	if err = e.materializeTx(tx, c.RootID, c.AfterID); err != nil {
+		return nil, err
+	}
 	m, err := treeTx(tx, c.RootID)
 	if err != nil {
 		return nil, err
@@ -633,11 +552,19 @@ func (e *Engine) mutate(c Command, op string, fn func(map[string]Task, int64) er
 		if c.Span.Start <= 0 || c.Span.End != nil && *c.Span.End < c.Span.Start {
 			return nil, fail("VALIDATION_ERROR", "任务时间范围无效")
 		}
-		if t, ok := m[c.ID]; ok {
+		if t, ok := m[c.ID]; ok && !e.periodModel {
 			t.StartAt = c.Span.Start
 			t.EndAt = c.Span.End
 			m[c.ID] = t
 		}
+	}
+	if e.periodModel {
+		if err = e.applyPlan(tx, &c, op, old, m); err != nil {
+			return nil, err
+		}
+		e.inheritPlans(m)
+	}
+	if c.Span != nil {
 		e.aggregate(m, now)
 	}
 	// Insert the new sibling in the same transaction as creation, including root peers.
@@ -689,6 +616,7 @@ func (e *Engine) mutate(c Command, op string, fn func(map[string]Task, int64) er
 	if err != nil {
 		return nil, err
 	}
+	e.inheritPlans(m)
 	if err = validateTree(m, old); err != nil {
 		return nil, err
 	}
@@ -719,7 +647,7 @@ func (e *Engine) mutate(c Command, op string, fn func(map[string]Task, int64) er
 	if err = e.stopCompletedPeriodTx(tx, old[c.RootID], m[c.RootID]); err != nil {
 		return nil, err
 	}
-	if c.StopPeriod {
+	if c.StopPeriod || e.periodModel && op == "delete" && c.ID == c.RootID {
 		if root, ok := m[c.RootID]; ok && root.SeriesID != nil {
 			if err = e.stopPeriodTx(tx, root); err != nil {
 				return nil, err
@@ -771,7 +699,9 @@ func (e *Engine) mutate(c Command, op string, fn func(map[string]Task, int64) er
 		}
 	}
 	if err = tx.Commit(); err == nil {
-		if c.RepeatRule != nil || completionChanged {
+		policyChanged := op == "update" && val(old[c.RootID].Postpone) != val(m[c.RootID].Postpone)
+		rangeChanged := c.Span != nil && (op != "create" || val(m[c.RootID].Date) < today(e.localNow()))
+		if c.RepeatRule != nil || completionChanged || rangeChanged || policyChanged {
 			e.lastDay = ""
 		}
 		e.signal()

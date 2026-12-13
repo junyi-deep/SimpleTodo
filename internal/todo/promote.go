@@ -45,6 +45,9 @@ func (e *Engine) Promote(c Command, revision string) ([]Task, error) {
 	if current != revision {
 		return nil, fail("CONFLICT", "列表已变化，请刷新后重试")
 	}
+	if err = e.materializeTx(tx, c.RootID, c.BeforeID); err != nil {
+		return nil, err
+	}
 	tree, err := treeTx(tx, c.RootID)
 	if err != nil {
 		return nil, err
@@ -69,6 +72,7 @@ func (e *Engine) Promote(c Command, revision string) ([]Task, error) {
 		t.RootID = node.ID
 		if id == node.ID {
 			t.ParentID = nil
+			t.FollowParent = false
 			t.Date = root.Date
 			t.Color = ptr("none")
 			t.Description = ptr("")

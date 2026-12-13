@@ -180,7 +180,11 @@ test("后续日期保留已完成子任务及完成样式", async ({ page, reque
   const day = new Date(boot.today + "T12:00:00");
   day.setDate(day.getDate() + 1);
   const tomorrow = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
-  await page.locator(`[data-timeline-day="${tomorrow}"]`).click();
+  await page.getByLabel("后一天", { exact: true }).click();
+  await expect(page.locator(".timeline-days .selected")).toHaveAttribute(
+    "data-timeline-day",
+    tomorrow,
+  );
   const completedRow = row(page, child.title);
   await expect(completedRow).toBeVisible();
   await expect(completedRow).toHaveClass(/done/);
@@ -194,7 +198,11 @@ test("后续日期保留已完成子任务及完成样式", async ({ page, reque
     "pending",
   );
   await page.reload();
-  await page.locator(`[data-timeline-day="${tomorrow}"]`).click();
+  await page.getByLabel("后一天", { exact: true }).click();
+  await expect(page.locator(".timeline-days .selected")).toHaveAttribute(
+    "data-timeline-day",
+    tomorrow,
+  );
   await expect(row(page, child.title)).toBeVisible();
 });
 test("日历子任务开关与甘特图调整起止时间", async ({ page, request }) => {
@@ -229,19 +237,13 @@ test("日历子任务开关与甘特图调整起止时间", async ({ page, reque
     steps: 10,
   });
   await page.mouse.up();
-  await expect
-    .poll(async () => {
-      const r = await call(request, "FindTask", t.id);
-      return r.endAt;
-    })
-    .not.toBeNull();
   const start = page.getByLabel("调整开始时间 甘特任务", { exact: true });
   await start.focus();
   await start.press("ArrowRight");
   await expect
     .poll(async () => {
       const r = await call(request, "FindTask", t.id);
-      return r.startAt > t.startAt;
+      return r.startAt > t.startAt && r.endAt > t.endAt;
     })
     .toBe(true);
   await page.screenshot({ path: "../.impeccable/review/workspace-gantt.png" });

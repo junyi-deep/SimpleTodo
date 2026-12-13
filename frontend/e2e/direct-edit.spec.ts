@@ -43,8 +43,8 @@ test("截图问题：稳定父子缩进、数字图标对齐、搜索铺满和�
   const rows = page.locator("[data-node]");
   const checks = await rows.locator(".task-check").all();
   const boxes = await Promise.all(checks.map((c) => c.boundingBox()));
-  expect(boxes[1]!.x - boxes[0]!.x).toBeCloseTo(22, 0);
-  expect(boxes[2]!.x - boxes[1]!.x).toBeCloseTo(22, 0);
+  expect(boxes[1]!.x - boxes[0]!.x).toBeCloseTo(18, 0);
+  expect(boxes[2]!.x - boxes[1]!.x).toBeCloseTo(18, 0);
   const first = rows.first();
   await first.hover();
   const progress = (await first.locator(".task-progress").boundingBox())!,

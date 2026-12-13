@@ -121,6 +121,19 @@ func (e *Engine) Export(format string, q Query, includeInbox bool, ids []string)
 
 	e.mu.Lock()
 	d, err := e.exportLocked()
+	if err == nil && e.periodModel && format != "json" && (q.View == "day" || q.View == "month") {
+		last := q.End
+		if last == "" {
+			last = q.Date
+		}
+		var projected []Task
+		var truncated bool
+		projected, truncated, err = e.projectRange(q.Date, last, 10000)
+		if truncated {
+			err = fail("VALIDATION_ERROR", "导出任务过多，请缩小日期范围")
+		}
+		d.Tasks = visibleTasks(append(d.Tasks, projected...), e.location())
+	}
 	e.mu.Unlock()
 	if err != nil {
 		return "", err
@@ -527,7 +540,19 @@ func remapTransfer(d Transfer, now int64) Transfer {
 			series[r.SeriesID] = ID()
 		}
 	}
+	keys := map[string]string{}
+	remapKey := func(t *Task) {
+		initPlan(t)
+		if keys[t.LogicalID] == "" {
+			keys[t.LogicalID] = ids[t.LogicalID]
+			if keys[t.LogicalID] == "" {
+				keys[t.LogicalID] = ID()
+			}
+		}
+		t.LogicalID = keys[t.LogicalID]
+	}
 	for i, t := range d.Tasks {
+		remapKey(&t)
 		t.ID = ids[t.ID]
 		t.RootID = ids[t.RootID]
 		if t.ParentID != nil {
@@ -561,7 +586,21 @@ func remapTransfer(d Transfer, now int64) Transfer {
 	for i, r := range d.Rules {
 		r.ID = rules[r.ID]
 		r.SeriesID = series[r.SeriesID]
+		for _, t := range r.Template {
+			if ids[t.ID] == "" {
+				ids[t.ID] = ID()
+			}
+		}
 		for j, t := range r.Template {
+			remapKey(&t)
+			t.ID = ids[t.ID]
+			t.RootID = ids[t.RootID]
+			if t.ParentID != nil {
+				t.ParentID = ptr(ids[*t.ParentID])
+			} else {
+				t.SeriesID = &r.SeriesID
+				t.RuleID = &r.ID
+			}
 			t.RemindAt = nil
 			t.ReminderTime = nil
 			t.ReminderZone = nil
@@ -620,7 +659,7 @@ func (e *Engine) CommitImport(token string) error {
 	}
 	defer tx.Rollback()
 	if p.Replace {
-		for _, table := range []string{"notification_jobs", "focus_sessions", "tasks", "repeat_rules", "repeat_series", "countdowns"} {
+		for _, table := range []string{"notification_jobs", "focus_sessions", "task_logical_expansion", "tasks", "repeat_rules", "repeat_series", "countdowns"} {
 			if _, err = tx.Exec("DELETE FROM " + table); err != nil {
 				return err
 			}
@@ -931,7 +970,7 @@ func checkBackup(path string) error {
 		return fail("IO_ERROR", "备份完整性校验失败")
 	}
 	var version int
-	if err = db.QueryRow("SELECT max(version) FROM schema_migrations").Scan(&version); err != nil || version < 1 || version > 4 {
+	if err = db.QueryRow("SELECT max(version) FROM schema_migrations").Scan(&version); err != nil || version < 1 || version > 5 {
 		return fail("SCHEMA_ERROR", "不支持的备份版本")
 	}
 	rows, err := db.Query("PRAGMA foreign_key_check")

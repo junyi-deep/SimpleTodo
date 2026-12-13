@@ -76,7 +76,7 @@ export function startTaskDrag(event: PointerEvent, id: string) {
       0,
       Math.min(
         Math.max(0, 5 - Number(source.dataset.height || 1)),
-        sourceDepth + Math.trunc((x - origin.x) / 22),
+        sourceDepth + Math.trunc((x - origin.x) / 18),
       ),
     );
     if (alt)
@@ -166,7 +166,7 @@ export function startTaskDrag(event: PointerEvent, id: string) {
     const base =
       rows.find((r) => Number(r.style.getPropertyValue("--depth")) === 0) ||
       first;
-    const left = base.getBoundingClientRect().left + 31 + depth * 22;
+    const left = base.getBoundingClientRect().left + 31 + depth * 18;
     Object.assign(gap.style, {
       left: left + "px",
       top: lineY + "px",

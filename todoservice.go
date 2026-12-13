@@ -135,13 +135,7 @@ func (s *TodoService) Update(c todo.Command) ([]todo.Task, error) {
 	if s.maintenance.Load() {
 		return nil, fmt.Errorf("MAINTENANCE: 正在维护数据，请稍后重试")
 	}
-	out, err := s.core().Update(c)
-	if err == nil && c.RepeatRule != nil {
-		if er := s.core().EnsureThrough(time.Now().AddDate(0, 0, 7).Format("2006-01-02")); er != nil {
-			s.app.Event.Emit("todo:error", er.Error())
-		}
-	}
-	return out, err
+	return s.core().Update(c)
 }
 func (s *TodoService) Complete(c todo.Command) ([]todo.Task, error) {
 	if s.maintenance.Load() {
@@ -153,7 +147,7 @@ func (s *TodoService) Delete(c todo.Command) ([]todo.Task, error) {
 	if s.maintenance.Load() {
 		return nil, fmt.Errorf("MAINTENANCE: 正在维护数据，请稍后重试")
 	}
-	if t, err := s.core().FindTask(c.ID); err == nil && t.ParentID == nil && t.SeriesID != nil {
+	if c.ID == c.RootID {
 		c.StopPeriod = true
 	}
 	return s.core().Delete(c)
@@ -192,10 +186,7 @@ func (s *TodoService) Repeat(r todo.RepeatRequest) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
-	if err := s.core().Repeat(r); err != nil {
-		return err
-	}
-	return s.core().EnsureThrough(time.Now().AddDate(0, 0, 7).Format("2006-01-02"))
+	return s.core().Repeat(r)
 }
 func (s *TodoService) Rules() ([]todo.Rule, error) { return s.core().Rules() }
 func (s *TodoService) StopFollowing(c todo.Command) error {
@@ -367,7 +358,10 @@ func (s *TodoService) Restore(name string) error {
 		}
 		return s.core().UpgradeTaskPeriods()
 	}
-	return s.core().Restore(name)
+	if err := s.core().Restore(name); err != nil {
+		return err
+	}
+	return s.core().UpgradeTaskPeriods()
 }
 func (s *TodoService) Migrate() error {
 	dir, err := s.app.Dialog.OpenFile().SetTitle("迁移数据到本地目录").CanChooseFiles(false).CanChooseDirectories(true).PromptForSingleSelection()

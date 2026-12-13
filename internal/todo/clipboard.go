@@ -83,8 +83,29 @@ func (e *Engine) PreviewPaste(content, target string) (Preview, error) {
 			}
 		}
 		start, _ := time.Parse("2006-01-02", target)
+		source, parseErr := time.Parse(time.DateOnly, origin)
+		shift := int(start.Sub(source) / (24 * time.Hour))
+		if parseErr != nil {
+			shift = 0
+		}
+		moved := func(ms int64) int64 { return time.UnixMilli(ms).In(e.location()).AddDate(0, 0, shift).UnixMilli() }
 		for i, t := range d.Tasks {
 			t = setState(t, false, e.now().UnixMilli())
+			if e.periodModel {
+				initPlan(&t)
+				t.LogicalID = t.ID
+				t.Progress = nil
+				if t.StartAt > 0 {
+					t.StartAt = moved(t.StartAt)
+				}
+				if end := effectiveEnd(t); end != nil {
+					t.EndAt = ptr(moved(*end))
+				} else {
+					t.EndAt = nil
+				}
+				t.PlannedEnd = t.EndAt
+				t.ExtendedUntil = nil
+			}
 			if t.ParentID == nil {
 				next := target
 				if t.Date != nil && origin != "" {

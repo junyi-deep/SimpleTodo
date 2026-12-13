@@ -25,10 +25,16 @@ const width = 30,
     Array.from({ length: 42 }, (_, i) => shiftDay(from.value, i)),
   );
 let stop: (() => void) | undefined;
+let loadSequence = 0;
 async function load() {
   if (busy.value) return;
   try {
-    all.value = await api("TaskReport", { view: "gantt", limit: 10000 });
+    const request = ++loadSequence;
+    const result = await api<Task[]>("TaskReport", {
+      view: "gantt",
+      limit: 10000,
+    });
+    if (request === loadSequence) all.value = result;
   } catch (e) {
     error.value = String(e);
   }
@@ -112,6 +118,7 @@ let gesture:
       mode: string;
       start: number;
       end: number | null;
+      version: string;
       pointer: number;
       target: HTMLElement;
     }
@@ -125,6 +132,7 @@ function begin(e: PointerEvent, t: Task, mode: string) {
   gesture = {
     x: e.clientX,
     task: t,
+    version: all.value.find((x) => x.id === t.rootId)?.version || t.version,
     mode,
     start: t.startAt || t.createdAt,
     end: t.endAt,
@@ -169,22 +177,34 @@ async function finish(e: PointerEvent) {
     drag.value = null;
     return;
   }
+  pendingChange = saveSpan(g.task, g.version, v.start, v.end);
+  await pendingChange;
+}
+let pendingChange = Promise.resolve();
+async function saveSpan(
+  t: Task,
+  version: string,
+  start: number,
+  end: number | null,
+) {
   busy.value = true;
+  ++loadSequence;
   error.value = "";
   try {
-    const current = await api<Task>("FindTask", g.task.rootId);
-    await api(
+    const saved = await api<Task[]>(
       "SetTaskSpan",
-      { ...s.command(g.task), expectedVersion: current.version },
-      v.start,
-      v.end,
+      { ...s.command(t), expectedVersion: version },
+      start,
+      end,
     );
+    const updated = new Map(saved.map((node) => [node.id, node]));
+    all.value = all.value.map((node) => updated.get(node.id) || node);
     emit("changed");
   } catch (e) {
     error.value = String(e);
   } finally {
-    busy.value = false;
     drag.value = null;
+    busy.value = false;
     await load();
   }
 }
@@ -192,39 +212,31 @@ function cancel() {
   gesture = undefined;
   drag.value = null;
 }
-async function keyboard(e: KeyboardEvent, t: Task, mode: string) {
-  if (!["ArrowLeft", "ArrowRight"].includes(e.key) || busy.value) return;
+function keyboard(e: KeyboardEvent, task: Task, mode: string) {
+  if (!["ArrowLeft", "ArrowRight"].includes(e.key) || gesture) return;
   e.preventDefault();
-  const n = e.key === "ArrowRight" ? 1 : -1,
-    d = new Date(t.startAt || t.createdAt);
-  d.setDate(d.getDate() + n);
-  let start = t.startAt || t.createdAt,
-    end = t.endAt;
-  if (mode === "start") start = d.getTime();
-  else {
-    const b = new Date(
-      end || new Date(shiftDay(from.value, 41) + "T23:59:59").getTime(),
-    );
-    b.setDate(b.getDate() + n);
-    end = b.getTime();
-  }
-  if (end !== null && start > end) return;
-  busy.value = true;
-  try {
-    const current = await api<Task>("FindTask", t.rootId);
-    await api(
-      "SetTaskSpan",
-      { ...s.command(t), expectedVersion: current.version },
-      start,
-      end,
-    );
-    emit("changed");
-  } catch (e) {
-    error.value = String(e);
-  } finally {
-    busy.value = false;
-    await load();
-  }
+  // A key press just after pointer-up belongs to the new range and version.
+  pendingChange = pendingChange.then(() => {
+    const t = all.value.find((node) => node.id === task.id);
+    if (!t) return;
+    const n = e.key === "ArrowRight" ? 1 : -1,
+      d = new Date(t.startAt || t.createdAt);
+    d.setDate(d.getDate() + n);
+    let start = t.startAt || t.createdAt,
+      end = t.endAt;
+    if (mode === "start") start = d.getTime();
+    else {
+      const b = new Date(
+        end || new Date(shiftDay(from.value, 41) + "T23:59:59").getTime(),
+      );
+      b.setDate(b.getDate() + n);
+      end = b.getTime();
+    }
+    if (end !== null && start > end) return;
+    const version =
+      all.value.find((node) => node.id === t.rootId)?.version || t.version;
+    return saveSpan(t, version, start, end);
+  });
 }
 </script>
 <template>

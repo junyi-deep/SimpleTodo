@@ -479,6 +479,9 @@ func (e *Engine) ReorderRoots(ids []string, revision string) error {
 	if r != revision {
 		return fail("CONFLICT", "列表已变化，请刷新")
 	}
+	if err = e.materializeTx(tx, ids...); err != nil {
+		return err
+	}
 	seen := make(map[string]bool, len(ids))
 	for i, id := range ids {
 		if seen[id] {
@@ -508,12 +511,20 @@ func (e *Engine) ReorderRoots(ids []string, revision string) error {
 func (e *Engine) FindTask(id string) (Task, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	t, err := scanTask(e.db.QueryRow("SELECT "+columns+" FROM tasks WHERE id=?", id))
+	tx, err := e.db.Begin()
+	if err != nil {
+		return Task{}, err
+	}
+	defer tx.Rollback()
+	if err = e.materializeTx(tx, id); err != nil {
+		return Task{}, err
+	}
+	t, err := scanTask(tx.QueryRow("SELECT "+columns+" FROM tasks WHERE id=?", id))
 	if err != nil {
 		return Task{}, fail("NOT_FOUND", "提醒对应的任务已经删除")
 	}
 	if t.ParentID != nil {
-		t, err = scanTask(e.db.QueryRow("SELECT "+columns+" FROM tasks WHERE id=?", t.RootID))
+		t, err = scanTask(tx.QueryRow("SELECT "+columns+" FROM tasks WHERE id=?", t.RootID))
 	}
 	return t, err
 }
@@ -528,6 +539,9 @@ func (e *Engine) Duplicate(c Command, date *string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err = e.materializeTx(tx, c.RootID); err != nil {
+		return err
+	}
 	source, err := treeTx(tx, c.RootID)
 	if err != nil {
 		return err
@@ -569,6 +583,9 @@ func (e *Engine) ReadTree(rootID string) ([]Task, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
+	if err = e.materializeTx(tx, rootID); err != nil {
+		return nil, err
+	}
 	m, err := treeTx(tx, rootID)
 	if err != nil {
 		return nil, err

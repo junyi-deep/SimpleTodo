@@ -15,19 +15,27 @@ func (e *Engine) PreviewBatch(ids []string, action, revision string) (Preview, e
 	if rev != revision {
 		return Preview{}, fail("CONFLICT", "列表已更新")
 	}
+	tx, err := e.db.Begin()
+	if err != nil {
+		return Preview{}, err
+	}
+	defer tx.Rollback()
+	if err = e.materializeTx(tx, ids...); err != nil {
+		return Preview{}, err
+	}
 	selected := map[string]Task{}
 	trees := map[string]map[string]Task{}
 	for _, id := range ids {
 		if _, ok := selected[id]; ok {
 			continue
 		}
-		t, err := scanTask(e.db.QueryRow("SELECT "+columns+" FROM tasks WHERE id=?", id))
+		t, err := scanTask(tx.QueryRow("SELECT "+columns+" FROM tasks WHERE id=?", id))
 		if err != nil {
 			return Preview{}, fail("NOT_FOUND", "所选任务不存在，请重新选择")
 		}
 		selected[id] = t
 		if trees[t.RootID] == nil {
-			rows, er := e.db.Query("SELECT "+columns+" FROM tasks WHERE root_id=?", t.RootID)
+			rows, er := tx.Query("SELECT "+columns+" FROM tasks WHERE root_id=?", t.RootID)
 			if er != nil {
 				return Preview{}, er
 			}
@@ -111,6 +119,9 @@ func (e *Engine) CommitBatch(token string) error {
 	trees := map[string]map[string]Task{}
 	for _, n := range p.Data.Tasks {
 		if trees[n.RootID] == nil {
+			if err = e.materializeTx(tx, n.RootID); err != nil {
+				return err
+			}
 			m, er := treeTx(tx, n.RootID)
 			if er != nil {
 				return er
@@ -177,6 +188,7 @@ func (e *Engine) CommitBatch(token string) error {
 					completedPeriods = append(completedPeriods, root)
 				}
 			}
+			e.inheritPlans(m)
 			if err = validateTree(m, previous); err != nil {
 				return err
 			}

@@ -11,7 +11,7 @@ import (
 )
 
 func sameTaskContent(a, b Task) bool {
-	return a.Title == b.Title && val(a.Description) == val(b.Description) && a.StartAt == b.StartAt && val(a.EndAt) == val(b.EndAt) && reflect.DeepEqual(a.TagIDs, b.TagIDs) && val(a.RemindAt) == val(b.RemindAt)
+	return a.Title == b.Title && val(a.Description) == val(b.Description) && a.StartAt == b.StartAt && val(a.PlannedEnd) == val(b.PlannedEnd) && a.FollowParent == b.FollowParent && val(a.Postpone) == val(b.Postpone) && reflect.DeepEqual(a.TagIDs, b.TagIDs) && val(a.RemindAt) == val(b.RemindAt)
 }
 
 type Tag struct {
@@ -307,10 +307,12 @@ func (e *Engine) TaskReport(q Query) ([]Task, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	query := "SELECT " + columns + " FROM tasks WHERE status<>'skipped' ORDER BY created_at,id"
+	var args []any
 	if q.View == "gantt" {
-		query = "SELECT t." + strings.ReplaceAll(columns, ",", ",t.") + " FROM tasks t JOIN tasks r ON r.id=t.root_id LEFT JOIN repeat_series s ON s.id=r.series_id WHERE t.status<>'skipped' AND (s.stopped_from IS NULL OR r.status='completed') ORDER BY t.created_at,t.id"
+		args = append(args, today(e.localNow()))
+		query = "SELECT t." + strings.ReplaceAll(columns, ",", ",t.") + " FROM tasks t JOIN tasks r ON r.id=t.root_id LEFT JOIN repeat_series s ON s.id=r.series_id WHERE t.status<>'skipped' AND (s.stopped_from IS NULL OR s.stopped_from>? OR r.status='completed' OR (r.is_exception=1 AND r.planned_date>s.stopped_from)) ORDER BY t.created_at,t.id"
 	}
-	rows, err := e.db.Query(query)
+	rows, err := e.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -322,7 +324,7 @@ func (e *Engine) SetTaskSpan(c Command, start int64, end *int64) ([]Task, error)
 	if start <= 0 || end != nil && *end < start {
 		return nil, fail("VALIDATION_ERROR", "结束时间不能早于开始时间")
 	}
-	c.Span = &TaskSpan{Start: start, End: end}
+	c.Span = &TaskSpan{Start: start, End: end, FollowParent: c.Span != nil && c.Span.FollowParent}
 	return e.mutate(c, "span", func(m map[string]Task, now int64) error {
 		t, ok := m[c.ID]
 		if !ok {
@@ -363,7 +365,7 @@ func (e *Engine) spanRulesTx(tx *sql.Tx, c Command, m map[string]Task) error {
 	if stopped != nil {
 		return nil
 	}
-	rules, err := allRules(tx)
+	r, err := ruleScan(tx.QueryRow("SELECT "+ruleColumns+" FROM repeat_rules WHERE id=?", val(root.RuleID)))
 	if err != nil {
 		return err
 	}
@@ -373,32 +375,27 @@ func (e *Engine) spanRulesTx(tx *sql.Tx, c Command, m map[string]Task) error {
 		s := time.UnixMilli(*c.Span.End).In(e.location()).Format("2006-01-02")
 		until = &s
 	}
-	earliest := "9999-12-31"
-	for _, r := range rules {
-		if r.SeriesID == *root.SeriesID && r.From < earliest {
-			earliest = r.From
-		}
-	}
-	for _, r := range rules {
-		if r.SeriesID != *root.SeriesID {
-			continue
-		}
-		if from < r.From && r.From == earliest {
-			r.From = from
-		}
-		r.Frequency = "daily"
-		r.Interval = 1
-		r.Until = until
-		r.Anchor = from
-		r.Template = sortedTree(m)
-		r.GeneratedThrough = e.localNow().AddDate(0, 0, -1).Format("2006-01-02")
-		if err = putRule(tx, r); err != nil {
+	if from < r.From {
+		var earlier bool
+		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM repeat_rules WHERE series_id=? AND effective_from<?)", r.SeriesID, r.From).Scan(&earlier); err != nil {
 			return err
 		}
+		if earlier {
+			return fail("CONFLICT", "该时间与之前的计划重叠")
+		}
+		r.From = from
+	}
+	r.Frequency = "daily"
+	r.Interval = 1
+	r.Until = until
+	r.Anchor = from
+	r.Template = sortedTree(m)
+	r.GeneratedThrough = e.localNow().AddDate(0, 0, -1).Format(time.DateOnly)
+	if err = putRule(tx, r); err != nil {
+		return err
 	}
 	cutoff := today(e.localNow())
-	_, err = tx.Exec("DELETE FROM tasks WHERE parent_id IS NULL AND series_id=? AND planned_date>? AND status='pending' AND is_exception=0 AND id<>?", *root.SeriesID, cutoff, root.ID)
-	return err
+	return discardProjections(tx, *root.SeriesID, cutoff, root.ID)
 }
 func (e *Engine) refreshDailyTemplateTx(tx *sql.Tx, m map[string]Task) error {
 	var root Task
@@ -408,27 +405,40 @@ func (e *Engine) refreshDailyTemplateTx(tx *sql.Tx, m map[string]Task) error {
 			break
 		}
 	}
-	if root.SeriesID == nil || root.Status != "pending" || val(root.Date) < today(e.localNow()) {
+	if root.SeriesID == nil || root.Status != "pending" {
 		return nil
 	}
-	rules, err := allRules(tx)
+	now := today(e.localNow())
+	if val(root.Date) < now {
+		// A backdated task can be edited before the first maintenance tick.
+		// Use the latest snapshot, never an older edit over a newer day.
+		var newer bool
+		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM tasks
+			WHERE parent_id IS NULL AND series_id=? AND planned_date>? AND planned_date<=?)`,
+			*root.SeriesID, root.Date, now).Scan(&newer); err != nil {
+			return err
+		}
+		if newer {
+			return nil
+		}
+	}
+	r, err := ruleScan(tx.QueryRow("SELECT "+ruleColumns+" FROM repeat_rules WHERE id=?", val(root.RuleID)))
 	if err != nil {
 		return err
 	}
-	for _, r := range rules {
-		if r.ID != val(root.RuleID) || r.Frequency != "daily" {
-			continue
-		}
-		r.Template = sortedTree(m)
-		// A reopened series may already need to regenerate dates before this row.
-		r.GeneratedThrough = min(r.GeneratedThrough, val(root.Date))
-		if err = putRule(tx, r); err != nil {
-			return err
-		}
-		_, err = tx.Exec("DELETE FROM tasks WHERE parent_id IS NULL AND series_id=? AND planned_date>? AND status='pending' AND is_exception=0", *root.SeriesID, val(root.Date))
+	if r.Frequency != "daily" {
+		return nil
+	}
+	// A future exception must not project its completion backwards.
+	if e.periodModel && val(root.Date) > now && val(root.Date) != r.From {
+		return nil
+	}
+	r.Template = sortedTree(m)
+	r.GeneratedThrough = min(r.GeneratedThrough, val(root.Date))
+	if err = putRule(tx, r); err != nil {
 		return err
 	}
-	return nil
+	return discardProjections(tx, *root.SeriesID, val(root.Date), root.ID)
 }
 
 func (e *Engine) stopPeriodTx(tx *sql.Tx, root Task) error {
@@ -443,9 +453,9 @@ func (e *Engine) stopPeriodFromTx(tx *sql.Tx, root Task, cut string) error {
 	if _, err := tx.Exec("UPDATE repeat_series SET stopped_from=CASE WHEN stopped_from IS NULL OR stopped_from>? THEN ? ELSE stopped_from END,version=version+1 WHERE id=?", cut, cut, *root.SeriesID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("UPDATE notification_jobs SET state='cancelled' WHERE source_type='task' AND state='pending' AND source_id IN (SELECT id FROM tasks WHERE series_id=? AND planned_date>=?)", *root.SeriesID, cut); err != nil {
+	if _, err := tx.Exec("UPDATE notification_jobs SET state='cancelled' WHERE source_type='task' AND state='pending' AND source_id IN (SELECT id FROM tasks WHERE series_id=? AND planned_date>=? AND (is_exception=0 OR id=?))", *root.SeriesID, cut, root.ID); err != nil {
 		return err
 	}
-	_, err := tx.Exec("DELETE FROM tasks WHERE parent_id IS NULL AND series_id=? AND planned_date>=? AND id<>? AND status='pending'", *root.SeriesID, cut, root.ID)
+	_, err := tx.Exec("DELETE FROM tasks WHERE parent_id IS NULL AND series_id=? AND planned_date>=? AND id<>? AND status='pending' AND is_exception=0", *root.SeriesID, cut, root.ID)
 	return err
 }

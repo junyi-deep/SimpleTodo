@@ -189,28 +189,52 @@ const year = computed(() => month.value.slice(0, 4)),
 const windowState = computed(() =>
   s.boot?.windows.find((w) => w.key === s.key),
 );
-const roots = computed(() =>
-  s.roots.filter((t) => {
+const keyword = computed(() =>
+  panel.value === "tasks" ? search.value.trim().toLowerCase() : "",
+);
+watch(
+  [keyword, () => JSON.stringify(s.filterTags), () => s.hideCompleted],
+  () => {
+    s.selected = [];
+  },
+);
+const matches = computed(() => {
+  if (!keyword.value && !s.filterTags.length) return undefined;
+  const result = new Set<string>();
+  const tags = new Set(
+    s.tags
+      .filter((tag) => tag.name.toLowerCase().includes(keyword.value))
+      .map((tag) => tag.id),
+  );
+  for (const task of s.snapshot.tasks) {
+    if (s.hideCompleted && task.status === "completed") continue;
     if (
       s.filterTags.length &&
-      !s.snapshot.tasks.some(
-        (n) =>
-          n.rootId === t.id &&
-          n.tagIds?.some((id) => s.filterTags.includes(id)),
-      )
+      !task.tagIds?.some((id) => s.filterTags.includes(id))
     )
-      return false;
-    const dateMatches =
-      panel.value !== "calendar" || t.date === activeDay.value;
-    const textMatches =
-      !search.value.trim() ||
-      s.snapshot.tasks.some(
-        (n) =>
-          n.rootId === t.id &&
-          n.title.toLowerCase().includes(search.value.toLowerCase()),
-      );
-    return dateMatches && textMatches;
-  }),
+      continue;
+    if (
+      keyword.value &&
+      ![task.title, task.description].some((text) =>
+        text?.toLowerCase().includes(keyword.value),
+      ) &&
+      !task.tagIds?.some((id) => tags.has(id))
+    )
+      continue;
+    let node: Task | undefined = task;
+    while (node && !result.has(node.id)) {
+      result.add(node.id);
+      node = node.parentId ? s.taskMap.get(node.parentId) : undefined;
+    }
+  }
+  return result;
+});
+const roots = computed(() =>
+  s.roots.filter(
+    (t) =>
+      (panel.value !== "calendar" || t.date === activeDay.value) &&
+      (!matches.value || matches.value.has(t.id)),
+  ),
 );
 const completed = computed(
   () => roots.value.filter((t) => t.status === "completed").length,
@@ -220,9 +244,6 @@ const calendarTasks = (day: string) =>
     (t) =>
       (!t.parentId || s.boot?.settings.calendarShowChildren === "true") &&
       (t.date || s.taskMap.get(t.rootId)?.date) === day &&
-      (!t.parentId ||
-        ((!t.startAt || dayString(new Date(t.startAt)) <= day) &&
-          (!t.endAt || dayString(new Date(t.endAt)) >= day))) &&
       t.status !== "skipped" &&
       (s.boot?.settings.calendarShowCompleted === "true" ||
         t.status !== "completed"),
@@ -1210,10 +1231,19 @@ onUnmounted(() => {
             v-model="search"
             placeholder="搜索任务"
             aria-label="搜索当前视图"
-        /></label>
+            @keydown.esc="search = ''" /></label
+        ><button
+          v-if="search"
+          class="icon-button"
+          aria-label="清空搜索"
+          @click="search = ''"
+        >
+          <X :size="13" />
+        </button>
         <div class="list-filters">
           <button
             class="icon-button"
+            :class="{ 'filter-on': s.filterTags.length || s.hideCompleted }"
             aria-label="过滤显示"
             title="过滤显示"
             :aria-expanded="filters"
@@ -1276,10 +1306,7 @@ onUnmounted(() => {
             aria-label="展开层级"
             title="展开层级"
             :aria-expanded="depthMenu"
-            @click="
-              depthMenu = !depthMenu;
-              if (depthMenu) s.resetExpansion();
-            "
+            @click="depthMenu = !depthMenu"
           >
             <Eye :size="16" />
           </button>
@@ -1313,6 +1340,11 @@ onUnmounted(() => {
               "
             />
             <div class="depth-scale"><span>1 层</span><span>5 层</span></div>
+            <div class="depth-commands">
+              <button @click="s.resetExpansion(5)">全部展开</button>
+              <button @click="s.resetExpansion(1)">全部折叠</button>
+              <button @click="s.resetExpansion()">恢复默认层级</button>
+            </div>
             <label
               ><input
                 type="checkbox"
@@ -1407,6 +1439,8 @@ onUnmounted(() => {
       <TaskList
         v-if="panel === 'tasks'"
         :roots="roots"
+        :matches="matches"
+        :keyword="keyword"
         :date="listView === 'inbox' ? null : s.date"
         :editing="editor?.id"
         :batch="batch"

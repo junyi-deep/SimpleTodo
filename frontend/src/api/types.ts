@@ -13,6 +13,11 @@ export interface Note {
   version: number;
 }
 export interface Task {
+  logicalId?: string;
+  plannedEnd?: number | null;
+  extendedUntil?: number | null;
+  followParent?: boolean;
+  progress?: { done: number; total: number; hidden: number };
   startAt: number;
   endAt: number | null;
   tagIds: string[];

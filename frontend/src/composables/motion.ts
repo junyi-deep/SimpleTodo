@@ -68,7 +68,13 @@ export function reveal(el: Element, kind: Kind = "pane", done?: () => void) {
           : kind === "row"
             ? {
                 opacity: [0, 1],
-                clipPath: ["inset(0 100% 0 0)", "inset(0 0% 0 0)"],
+                transform: ["translateY(-4px)", "translateY(0)"],
+                ...(el.getAttribute("role") === "listitem"
+                  ? {
+                      height: ["0px", el.getBoundingClientRect().height + "px"],
+                      overflow: ["hidden", "hidden"],
+                    }
+                  : {}),
               }
             : {
                 opacity: [0.35, 1],
@@ -86,6 +92,13 @@ export function leave(el: Element, kind: Kind = "pane", done?: () => void) {
     el,
     {
       opacity: [1, 0],
+      ...(kind === "row" && el.getAttribute("role") === "listitem"
+        ? {
+            height: [el.getBoundingClientRect().height + "px", "0px"],
+            overflow: ["hidden", "hidden"],
+            transform: ["translateY(0)", "translateY(-3px)"],
+          }
+        : {}),
       ...(kind === "drawer"
         ? { transform: ["translateX(0)", "translateX(100%)"] }
         : {}),

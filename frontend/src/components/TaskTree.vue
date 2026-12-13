@@ -28,10 +28,13 @@ import TaskEditor from "./TaskEditor.vue";
 import ReminderPopover from "./ReminderPopover.vue";
 import TaskPlacement from "./TaskPlacement.vue";
 import { api, confirmAction } from "../api";
-import { type Task, dayString } from "../api/types";
+import { completedRange, localMinute } from "../composables/taskTime";
+import { type Task } from "../api/types";
 import { useTodo } from "../stores/todo";
 const props = defineProps<{
   root: Task;
+  keyword?: string;
+  matches?: Set<string>;
   peers?: Task[];
   compact?: boolean;
   editing?: string;
@@ -72,55 +75,64 @@ const nodes = computed(() =>
     s.snapshot.tasks.filter((t) => t.rootId === props.root.id),
   ),
   index = computed(() => new Map(nodes.value.map((t) => [t.id, t])));
-const children = (id: string) =>
-  nodes.value
-    .filter((t) => {
-      const day = props.root.date || s.date;
-      return (
-        t.parentId === id &&
-        (t.status === "completed" ||
-          (props.root.exception &&
-            props.root.date !== props.root.occurrenceDate) ||
-          ((!t.startAt || dayString(new Date(t.startAt)) <= day) &&
-            (!t.endAt || dayString(new Date(t.endAt)) >= day)))
-      );
-    })
-    .sort((a, b) => {
+const childMap = computed(() => {
+  const map = new Map<string, Task[]>();
+  for (const t of nodes.value) {
+    if (!t.parentId) continue;
+    if (!map.has(t.parentId)) map.set(t.parentId, []);
+    map.get(t.parentId)!.push(t);
+  }
+  for (const list of map.values())
+    list.sort((a, b) => {
       if (s.boot?.settings.completedBottom === "true" && a.status !== b.status)
         return a.status === "completed" ? 1 : -1;
       return a.order - b.order || a.id.localeCompare(b.id);
     });
-const progress = (id: string) => {
-  let done = 0,
-    total = 0;
-  const visit = (key: string) => {
-    const cs = children(key);
-    if (!cs.length) {
-      total++;
-      if (index.value.get(key)?.status === "completed") done++;
-    } else cs.forEach((c) => visit(c.id));
-  };
-  visit(id);
-  return { done, total };
-};
-function matchesTag(t: Task): boolean {
+  return map;
+});
+const children = (id: string) => childMap.value.get(id) || [];
+const visibleChildren = (id: string) =>
+  children(id).filter(
+    (t) =>
+      (!s.hideCompleted || t.status !== "completed") &&
+      (!props.matches || props.matches.has(t.id)),
+  );
+const temporaryCollapsed = ref(new Set<string>());
+watch(
+  () => [props.keyword, s.filterTags],
+  () => temporaryCollapsed.value.clear(),
+);
+const isOpen = (id: string) =>
+  props.matches ? !temporaryCollapsed.value.has(id) : expanded.value.has(id);
+function titleParts(title: string) {
+  const query = props.keyword;
+  if (!query) return [title];
+  const parts: string[] = [];
+  let from = 0;
+  const text = title.toLowerCase();
+  for (let i = text.indexOf(query); i >= 0; i = text.indexOf(query, from)) {
+    parts.push(title.slice(from, i), title.slice(i, i + query.length));
+    from = i + query.length;
+  }
+  parts.push(title.slice(from));
+  return parts;
+}
+function progressHint(t: Task) {
+  const p = t.progress!;
   return (
-    !s.filterTags.length ||
-    t.tagIds?.some((id) => s.filterTags.includes(id)) ||
-    children(t.id).some(matchesTag)
+    "已完成 " +
+    p.done +
+    " / " +
+    p.total +
+    " 项" +
+    (p.hidden ? "，其中 " + p.hidden + " 项不在当天范围内" : "")
   );
 }
 const rows = computed(() => {
   const out: { task: Task; depth: number }[] = [];
   const walk = (t: Task, depth: number) => {
     out.push({ task: t, depth });
-    if (expanded.value.has(t.id))
-      children(t.id)
-        .filter(
-          (c) =>
-            (!s.hideCompleted || c.status !== "completed") && matchesTag(c),
-        )
-        .forEach((c) => walk(c, depth + 1));
+    if (isOpen(t.id)) visibleChildren(t.id).forEach((c) => walk(c, depth + 1));
   };
   walk(props.root, 0);
   return out;
@@ -182,6 +194,11 @@ function subtreeHeight(id: string): number {
   return visit(id);
 }
 function toggle(id: string) {
+  if (props.matches) {
+    if (temporaryCollapsed.value.has(id)) temporaryCollapsed.value.delete(id);
+    else temporaryCollapsed.value.add(id);
+    return;
+  }
   const next = new Set(expanded.value);
   if (next.has(id)) next.delete(id);
   else next.add(id);
@@ -395,10 +412,10 @@ async function keydown(e: KeyboardEvent, t: Task) {
     e.preventDefault();
     const i = rows.value.findIndex((r) => r.task.id === t.id);
     if (e.key === "ArrowRight") {
-      if (children(t.id).length && !expanded.value.has(t.id)) toggle(t.id);
+      if (visibleChildren(t.id).length && !isOpen(t.id)) toggle(t.id);
       else rowFocus.value = rows.value[i + 1]?.task.id || t.id;
     } else if (e.key === "ArrowLeft") {
-      if (expanded.value.has(t.id)) toggle(t.id);
+      if (visibleChildren(t.id).length && isOpen(t.id)) toggle(t.id);
       else rowFocus.value = t.parentId || t.id;
     } else {
       const visible = Array.from(
@@ -584,6 +601,7 @@ async function dropNode(e: DragEvent, t: Task) {
                 : [...s.selected, t.id]
             "
           />
+          <span v-if="depth && !batch" aria-hidden="true" class="tree-branch" />
           <span
             class="drag-handle"
             :draggable="false"
@@ -602,15 +620,15 @@ async function dropNode(e: DragEvent, t: Task) {
             ><GripVertical :size="13"
           /></span>
           <button
-            v-if="children(t.id).length"
+            v-if="visibleChildren(t.id).length"
             class="tree-toggle"
-            :aria-label="expanded.has(t.id) ? '折叠子任务' : '展开子任务'"
-            :aria-expanded="expanded.has(t.id)"
+            :aria-label="isOpen(t.id) ? '折叠子任务' : '展开子任务'"
+            :aria-expanded="isOpen(t.id)"
             @click="toggle(t.id)"
           >
             <ChevronRight
               :size="13"
-              :class="{ rotate: expanded.has(t.id) }"
+              :class="{ rotate: isOpen(t.id) }"
             /></button
           ><span v-else class="tree-toggle spacer" />
           <button
@@ -618,7 +636,7 @@ async function dropNode(e: DragEvent, t: Task) {
             class="task-check"
             :class="{
               checked: t.status === 'completed',
-              partial: t.status !== 'completed' && progress(t.id).done > 0,
+              partial: t.status !== 'completed' && !!t.progress?.done,
             }"
             :aria-label="
               t.status === 'completed' ? '取消完成' : '完成任务及所有后代'
@@ -629,7 +647,7 @@ async function dropNode(e: DragEvent, t: Task) {
           >
             <svg v-if="t.status === 'completed'" viewBox="0 0 16 16">
               <path d="m3 8 3 3 7-7" /></svg
-            ><span v-else-if="progress(t.id).done > 0" />
+            ><span v-else-if="!!t.progress?.done" />
           </button>
           <div class="task-copy">
             <InlineTitle
@@ -641,10 +659,14 @@ async function dropNode(e: DragEvent, t: Task) {
               v-else
               class="task-title"
               :title="t.title"
+              :aria-label="t.title"
               @click="titleClick(t)"
               :disabled="s.saving"
             >
-              {{ t.title }}</button
+              <template v-for="(part, i) in titleParts(t.title)" :key="i"
+                ><mark v-if="i % 2">{{ part }}</mark
+                ><template v-else>{{ part }}</template></template
+              ></button
             ><small v-if="!t.parentId && t.remindAt" class="task-reminder"
               ><Bell :size="10" />{{
                 new Date(t.remindAt).toLocaleString("zh-CN", {
@@ -658,9 +680,24 @@ async function dropNode(e: DragEvent, t: Task) {
             <small
               v-if="t.status === 'completed' && t.completedAt"
               class="task-time"
-              >{{ new Date(t.createdAt).toLocaleString("zh-CN") }} ~
-              {{ new Date(t.completedAt).toLocaleString("zh-CN") }}</small
+              :title="
+                new Date(t.createdAt).toLocaleString() +
+                ' ~ ' +
+                new Date(t.completedAt).toLocaleString()
+              "
+              >{{ completedRange(t) }}</small
             >
+            <small
+              v-else-if="t.extendedUntil && !t.followParent"
+              class="task-extension"
+              :title="
+                '原计划至 ' +
+                localMinute(t.plannedEnd || t.extendedUntil).replace('T', ' ')
+              "
+            >
+              <CalendarDays :size="11" />已延期至
+              {{ localMinute(t.extendedUntil).slice(5, 10).replace("-", "/") }}
+            </small>
             <div
               v-if="
                 t.tagIds?.length &&
@@ -685,10 +722,29 @@ async function dropNode(e: DragEvent, t: Task) {
             :task="t"
             @close="tagging = null"
           />
-          <span v-if="children(t.id).length" class="task-progress"
-            >{{ progress(t.id).done }}/{{ progress(t.id).total }}</span
+          <span
+            v-if="t.progress"
+            class="task-progress"
+            :title="progressHint(t)"
+            :aria-label="progressHint(t)"
           >
-
+            <span class="progress-count"
+              >{{ t.progress.done }}/{{ t.progress.total }}</span
+            >
+            <span class="progress-track" aria-hidden="true"
+              ><span
+                :style="{
+                  transform:
+                    'scaleX(' + t.progress.done / t.progress.total + ')',
+                }"
+            /></span>
+            <span
+              v-if="t.progress.hidden"
+              class="progress-hidden"
+              aria-hidden="true"
+              >{{ t.progress.hidden }} 项跨日</span
+            >
+          </span>
           <div
             class="task-actions"
             :class="{ 'confirming-delete': deletePending === t.id }"
@@ -745,8 +801,8 @@ async function dropNode(e: DragEvent, t: Task) {
             </button>
             <button
               class="icon-button action-date"
-              :aria-label="t.parentId ? '移动到其他父任务' : '调整任务时间'"
-              :title="t.parentId ? '移动到其他父任务' : '调整任务时间'"
+              :aria-label="t.parentId ? '调整时间或父任务' : '调整任务时间'"
+              :title="t.parentId ? '调整时间或父任务' : '调整任务时间'"
               @click.stop="showPlacement(t)"
             >
               <CalendarDays :size="14" />
@@ -774,7 +830,7 @@ async function dropNode(e: DragEvent, t: Task) {
         <div
           v-if="sibling && siblingAnchor?.afterId === t.id"
           class="draft-task-row sibling-task-row"
-          :style="{ paddingLeft: `${siblingAnchor.depth * 22 + 31}px` }"
+          :style="{ paddingLeft: `${siblingAnchor.depth * 18 + 31}px` }"
         >
           <span class="draft-check" /><InlineTitle
             :key="sibling.id"
@@ -791,7 +847,7 @@ async function dropNode(e: DragEvent, t: Task) {
         <div
           v-if="adding && childDraft?.afterId === t.id"
           class="draft-task-row sibling-task-row"
-          :style="{ paddingLeft: `${childDraft.depth * 22 + 31}px` }"
+          :style="{ paddingLeft: `${childDraft.depth * 18 + 31}px` }"
         >
           <span class="draft-check" /><InlineTitle
             :key="adding!"

@@ -97,12 +97,29 @@ func (e *Engine) UpgradeTaskPeriods() error {
 				r.Template[i].StartAt = at.UnixMilli()
 				changed = true
 			}
-			if r.Until != nil && r.Template[i].EndAt == nil {
+			if r.Until != nil && r.Template[i].EndAt == nil && r.Template[i].ParentID == nil && r.Template[i].LogicalID == "" {
 				end, er := wallTime(*r.Until, "23:59", e.location())
 				if er != nil {
 					return er
 				}
 				r.Template[i].EndAt = ptr(end.UnixMilli() + 59999)
+				changed = true
+			}
+			if r.Template[i].LogicalID == "" {
+				initPlan(&r.Template[i])
+				if r.Template[i].ParentID == nil {
+					r.Template[i].LogicalID = r.SeriesID
+					// A v4 completion replaced ends_at. Its original bound is still in the template.
+					if _, err = tx.Exec("UPDATE tasks SET planned_end=? WHERE rule_id=? AND status='completed' AND parent_id IS NULL", r.Template[i].EndAt, r.ID); err != nil {
+						return err
+					}
+				}
+				if r.Template[i].ParentID != nil && legacyDefaultChild(r.Template[i], e.location()) {
+					r.Template[i].FollowParent = true
+				}
+				if _, err = tx.Exec("UPDATE tasks SET logical_id=?,follow_parent=? WHERE id=?", r.Template[i].LogicalID, r.Template[i].FollowParent, r.Template[i].ID); err != nil {
+					return err
+				}
 				changed = true
 			}
 			if r.Template[i].ParentID == nil && legacyOff[r.SeriesID] {
@@ -115,7 +132,7 @@ func (e *Engine) UpgradeTaskPeriods() error {
 			if restoreCompletedChildren {
 				_, err = tx.Exec("DELETE FROM tasks WHERE parent_id IS NULL AND rule_id=? AND planned_date>=? AND status='pending' AND is_exception=0 AND id<>?", r.ID, today(e.localNow()), templateRootID)
 			} else {
-				_, err = tx.Exec("DELETE FROM tasks WHERE parent_id IS NULL AND rule_id=? AND planned_date>? AND status='pending' AND is_exception=0", r.ID, today(e.localNow()))
+				_, err = tx.Exec("DELETE FROM tasks WHERE parent_id IS NULL AND rule_id=? AND planned_date>? AND status='pending' AND is_exception=0 AND id<>?", r.ID, today(e.localNow()), templateRootID)
 			}
 			if err != nil {
 				return err
@@ -124,6 +141,10 @@ func (e *Engine) UpgradeTaskPeriods() error {
 				return err
 			}
 		}
+	}
+	if _, err = tx.Exec(`UPDATE notification_jobs SET state='cancelled'
+		WHERE source_type='task' AND state='pending' AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=source_id)`); err != nil {
+		return err
 	}
 	if _, err = tx.Exec("UPDATE tasks SET ends_at=completed_at WHERE status='completed' AND series_id IS NULL AND ends_at IS NULL"); err != nil {
 		return err
@@ -157,36 +178,54 @@ func (e *Engine) extendDailySpansTx(tx *sql.Tx, global string) (bool, error) {
 		if r.Frequency != "daily" || r.Until == nil || *r.Until >= day {
 			continue
 		}
-		var n int
-		err = tx.QueryRow("SELECT count(*) FROM tasks WHERE series_id=? AND parent_id IS NULL AND status='pending' AND (auto_postpone_policy='on' OR (auto_postpone_policy='inherit' AND ?='true'))", r.SeriesID, global).Scan(&n)
+		// Only the latest segment owns the active policy. An old pending
+		// occurrence must never re-enable a disabled or superseded plan.
+		var active bool
+		err = tx.QueryRow(`SELECT stopped_from IS NULL AND NOT EXISTS
+   (SELECT 1 FROM repeat_rules WHERE series_id=? AND effective_from>?)
+   FROM repeat_series WHERE id=?`, r.SeriesID, r.From, r.SeriesID).Scan(&active)
 		if err != nil {
 			return false, err
 		}
-		if n == 0 {
+		if !active {
 			continue
 		}
-		var stopped *string
-		if err = tx.QueryRow("SELECT stopped_from FROM repeat_series WHERE id=?", r.SeriesID).Scan(&stopped); err != nil {
-			return false, err
-		}
-		if stopped != nil {
-			continue
-		}
-		end, er := wallTime(day, "23:59", e.location())
-		if er != nil {
-			return false, er
-		}
-		endAt := end.UnixMilli() + 59999
-		r.Until = ptr(day)
-		for i := range r.Template {
-			if r.Template[i].Status != "completed" {
-				r.Template[i].EndAt = ptr(endAt)
+		var root Task
+		tree := map[string]Task{}
+		for _, t := range r.Template {
+			initPlan(&t)
+			tree[t.ID] = t
+			if t.ParentID == nil {
+				root = t
 			}
 		}
+		if root.Status != "pending" || val(root.Postpone) == "off" || val(root.Postpone) != "on" && global != "true" {
+			continue
+		}
+		now := e.localNow()
+		end := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, e.location()).UnixMilli() - 1
+		root.ExtendedUntil = &end
+		root.EndAt = &end
+		root.Version++
+		tree[root.ID] = root
+		e.inheritPlans(tree)
+		previousEnd := *r.Until
+		r.Until = &day
+		r.Template = sortedTree(tree)
 		if err = putRule(tx, r); err != nil {
 			return false, err
 		}
-		if _, err = tx.Exec("UPDATE tasks SET ends_at=?,updated_at=? WHERE (series_id=? OR root_id IN (SELECT id FROM tasks WHERE series_id=?)) AND status='pending' AND (ends_at IS NULL OR ends_at<?)", endAt, e.now().UnixMilli(), r.SeriesID, r.SeriesID, endAt); err != nil {
+		// Keep only the current plan owner and the original anchor in sync.
+		// Historical edits, completion times and content timestamps are immutable.
+		_, err = tx.Exec(`WITH RECURSIVE inherited(id) AS (
+    SELECT id FROM tasks WHERE rule_id=? AND status='pending' AND (id=? OR occurrence_date=? OR occurrence_date=?)
+    UNION ALL
+    SELECT t.id FROM tasks t JOIN inherited p ON t.parent_id=p.id
+    WHERE t.follow_parent=1 AND t.status='pending'
+    )
+    UPDATE tasks SET ends_at=?,extended_until=?,version=version+1
+    WHERE id IN inherited AND planned_end IS NOT NULL AND ends_at<?`, r.ID, root.ID, r.From, previousEnd, end, end, end)
+		if err != nil {
 			return false, err
 		}
 		changed = true
@@ -200,6 +239,13 @@ func activeOnDay(t Task, day string, loc *time.Location) bool {
 	}
 	return (t.StartAt == 0 || time.UnixMilli(t.StartAt).In(loc).Format("2006-01-02") <= day) && (t.EndAt == nil || time.UnixMilli(*t.EndAt).In(loc).Format("2006-01-02") >= day)
 }
+
+// A completed step remains part of its parent's history. Upcoming work
+// still blocks completion, but an expired independent step does not.
+func countsTowardCompletion(t Task, day string, loc *time.Location) bool {
+	return day == "" || t.Status == "completed" || t.EndAt == nil || today(time.UnixMilli(*t.EndAt).In(loc)) >= day
+}
+
 func (e *Engine) aggregate(m map[string]Task, now int64) {
 	if len(m) == 0 {
 		return
@@ -222,8 +268,7 @@ func (e *Engine) aggregate(m map[string]Task, now int64) {
 			if val(t.ParentID) != id {
 				continue
 			}
-			futurePending := t.Status == "pending" && day != "" && today(time.UnixMilli(t.StartAt).In(e.location())) > day
-			if t.Status == "completed" || activeOnDay(t, day, e.location()) || futurePending {
+			if countsTowardCompletion(t, day, e.location()) {
 				visible[t.ID] = t
 				add(t.ID)
 			}
@@ -242,11 +287,12 @@ func (e *Engine) aggregate(m map[string]Task, now int64) {
 }
 
 func (e *Engine) completionCutoff(root Task) string {
+	if root.Date != nil {
+		return *root.Date
+	}
 	day := today(time.UnixMilli(*root.CompletedAt).In(e.location()))
-	for _, date := range []*string{root.Date, root.OccurrenceDate} {
-		if date != nil && *date < day {
-			day = *date
-		}
+	if root.OccurrenceDate != nil {
+		return min(day, *root.OccurrenceDate)
 	}
 	return day
 }
@@ -270,7 +316,7 @@ func (e *Engine) reconcileCompletionTx(tx *sql.Tx, before, tasks map[string]Task
 		case task.Status == "completed" && old.Status != "completed":
 			task.EndAt = ptr(max(task.StartAt, *task.CompletedAt))
 		case task.Status == "pending" && old.CompletedAt != nil:
-			// setState already cleared any end time written by completion.
+			task.EndAt = effectiveEnd(task)
 		default:
 			continue
 		}
@@ -291,18 +337,22 @@ func (e *Engine) reconcileCompletionTx(tx *sql.Tx, before, tasks map[string]Task
 	if stopped == nil || *stopped != e.completionCutoff(old) {
 		return changed, nil
 	}
-	// The completion stop leaves the original rule intact for undo.
+	// The user may have changed or cleared the planned end while completed.
+	// Only the plan owner can update the rule. Undoing a dated exception
+	// must not overwrite the other dates with its local settings.
 	rule, err := ruleScan(tx.QueryRow("SELECT "+ruleColumns+" FROM repeat_rules WHERE id=?", val(root.RuleID)))
 	if err != nil {
 		return false, err
 	}
-	if root.EndAt == nil {
-		for _, node := range rule.Template {
-			if node.ParentID == nil && val(node.EndAt) >= root.StartAt {
-				root.EndAt = node.EndAt
-				tasks[rootID] = root
-				break
-			}
+	if val(root.Date) == rule.From || val(root.Date) == today(e.localNow()) {
+		rule.Until = nil
+		if root.EndAt != nil {
+			rule.Until = ptr(today(time.UnixMilli(*root.EndAt).In(e.location())))
+		}
+		rule.Anchor = today(time.UnixMilli(root.StartAt).In(e.location()))
+		rule.Template = sortedTree(tasks)
+		if err = putRule(tx, rule); err != nil {
+			return false, err
 		}
 	}
 	if _, err = tx.Exec("UPDATE repeat_series SET stopped_from=NULL,version=version+1 WHERE id=?", *root.SeriesID); err != nil {

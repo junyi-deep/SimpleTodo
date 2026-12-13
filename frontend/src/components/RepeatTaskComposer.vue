@@ -40,12 +40,6 @@ async function save() {
       color: "none",
       postpone: "inherit",
       span: { start: a, end: b },
-      repeatRule: {
-        frequency: "daily",
-        interval: 1,
-        until: end.value || null,
-        weekdays: [],
-      },
     }),
   );
   if (out) {

@@ -77,20 +77,7 @@ func main() {
 			c.Password = old.Password
 		}
 		return releases.SaveProxy(proxyPath, c)
-	}, "Query": e.Query, "SetTimezone": e.SetTimezone, "SeriesImpact": e.SeriesImpact, "FindTask": e.FindTask, "ReadTree": e.ReadTree, "Duplicate": e.Duplicate, "Create": e.Create, "Update": func(c todo.Command) ([]todo.Task, error) {
-		out, err := e.Update(c)
-		if err == nil && c.RepeatRule != nil {
-			if er := e.EnsureThrough(time.Now().In(mustZone(e.Timezone())).AddDate(0, 0, 7).Format("2006-01-02")); er != nil {
-				log.Print(er)
-			}
-		}
-		return out, err
-	}, "Complete": e.Complete, "Delete": e.Delete, "Move": e.Move, "Reparent": e.Reparent, "Nest": e.Nest, "Promote": e.Promote, "Reorder": e.ReorderRoots, "Repeat": func(r todo.RepeatRequest) error {
-		if err := e.Repeat(r); err != nil {
-			return err
-		}
-		return e.EnsureThrough(time.Now().AddDate(0, 0, 7).Format("2006-01-02"))
-	}, "LocalCalendarState": func(from, to string) (todo.LocalCalendarState, error) {
+	}, "Query": e.Query, "SetTimezone": e.SetTimezone, "SeriesImpact": e.SeriesImpact, "FindTask": e.FindTask, "ReadTree": e.ReadTree, "Duplicate": e.Duplicate, "Create": e.Create, "Update": e.Update, "Complete": e.Complete, "Delete": e.Delete, "Move": e.Move, "Reparent": e.Reparent, "Nest": e.Nest, "Promote": e.Promote, "Reorder": e.ReorderRoots, "Repeat": e.Repeat, "LocalCalendarState": func(from, to string) (todo.LocalCalendarState, error) {
 		a, er := time.Parse("2006-01-02", from)
 		if er != nil {
 			return todo.LocalCalendarState{}, er
@@ -189,12 +176,4 @@ func main() {
 	if err = server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
-}
-
-func mustZone(name string) *time.Location {
-	loc, err := time.LoadLocation(name)
-	if err != nil {
-		return time.Local
-	}
-	return loc
 }

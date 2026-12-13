@@ -3,6 +3,7 @@ import { ref, onMounted, onUnmounted, computed } from "vue";
 import { X } from "lucide-vue-next";
 import { api, confirmAction } from "../api";
 import { useTodo } from "../stores/todo";
+import { localMinute as local, useTaskTime } from "../composables/taskTime";
 import type { Task } from "../api/types";
 import CustomSelect from "./CustomSelect.vue";
 import { registerEditorGuard } from "../composables/editorGuard";
@@ -14,15 +15,18 @@ const props = defineProps<{ task: Task }>(),
   parent = ref(props.task.parentId || ""),
   busy = ref(false),
   error = ref("");
-function local(ms: number) {
-  const d = new Date(ms);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}T${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-}
-const start = ref(local(props.task.startAt || props.task.createdAt)),
-  end = ref(props.task.endAt ? local(props.task.endAt) : "");
-const initial = JSON.stringify([parent.value, start.value, end.value]);
+const { start, end, follow, span, spanChanged, valid } = useTaskTime(
+  props.task,
+);
+const initial = JSON.stringify([
+  parent.value,
+  start.value,
+  end.value,
+  follow.value,
+]);
 const dirty = () =>
-  JSON.stringify([parent.value, start.value, end.value]) !== initial;
+  JSON.stringify([parent.value, start.value, end.value, follow.value]) !==
+  initial;
 const canLeave = async () =>
   !busy.value && (!dirty() || (await confirmAction("放弃未保存的时间设置？")));
 const release = registerEditorGuard(dirty, canLeave);
@@ -48,24 +52,13 @@ async function cancel() {
 }
 const expectedVersion = s.command(props.task).expectedVersion;
 async function save() {
-  const originalStart = props.task.startAt || props.task.createdAt;
-  const a =
-      start.value === local(originalStart)
-        ? originalStart
-        : new Date(start.value).getTime(),
-    b = end.value
-      ? props.task.endAt && end.value === local(props.task.endAt)
-        ? props.task.endAt
-        : new Date(end.value).getTime()
-      : null;
-  if (!Number.isFinite(a) || (b !== null && b < a)) {
+  if (!valid.value) {
     error.value = "请选择有效的起止时间";
     return;
   }
-  const spanChanged = a !== originalStart || b !== props.task.endAt;
   const parentChanged =
     props.task.parentId && parent.value !== props.task.parentId;
-  if (!spanChanged && !parentChanged) {
+  if (!spanChanged.value && !parentChanged) {
     emit("close");
     return;
   }
@@ -76,9 +69,15 @@ async function save() {
       await api("Reparent", {
         ...c,
         parentId: parent.value,
-        span: spanChanged ? { start: a, end: b } : null,
+        span: spanChanged.value ? span.value : null,
       });
-    else await api("SetTaskSpan", c, a, b);
+    else
+      await api(
+        "SetTaskSpan",
+        { ...c, span: span.value },
+        span.value.start,
+        span.value.end,
+      );
     await s.load();
     emit("close");
   } catch (e) {
@@ -118,21 +117,39 @@ async function save() {
               {{ t.title }}
             </option></CustomSelect
           ></label
-        ><label class="field"
-          ><span>开始时间</span
-          ><input
-            v-model="start"
-            aria-label="开始时间"
-            type="datetime-local" /></label
-        ><label class="field"
-          ><span>结束时间（可选）</span
-          ><input
-            v-model="end"
-            aria-label="结束时间"
-            type="datetime-local"
-            :min="start"
-        /></label>
-        <p class="muted small">留空结束时间时，任务会持续显示到完成。</p>
+        >
+        <label class="plan-follow" v-if="task.parentId"
+          ><input type="checkbox" v-model="follow" />跟随父任务时间</label
+        >
+        <template v-if="!follow"
+          ><label class="field"
+            ><span>开始时间</span
+            ><input
+              v-model="start"
+              aria-label="开始时间"
+              type="datetime-local" /></label
+          ><label class="field"
+            ><span>结束时间（可选）</span
+            ><input
+              v-model="end"
+              aria-label="结束时间"
+              type="datetime-local"
+              :min="start"
+          /></label>
+          <p class="muted small">
+            {{
+              task.parentId
+                ? "独立时间仅在父任务的日期范围内生效。"
+                : "留空结束时间时，任务会持续显示到完成。"
+            }}
+          </p></template
+        >
+        <p
+          class="plan-extension"
+          v-if="task.status === 'pending' && task.extendedUntil && !spanChanged"
+        >
+          已自动延期至 {{ local(task.extendedUntil).replace("T", " ") }}
+        </p>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
       </div>
       <footer class="dialog-footer">

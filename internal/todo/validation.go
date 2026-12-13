@@ -62,7 +62,13 @@ func validateExchange(d Transfer) error {
 			}
 		}
 		ids := map[string]bool{}
+		keys := map[string]bool{}
 		for _, t := range r.Template {
+			initPlan(&t)
+			if t.ID == "" || keys[t.LogicalID] {
+				return fail("VALIDATION_ERROR", "任务计划标识无效或重复")
+			}
+			keys[t.LogicalID] = true
 			if ids[t.ID] {
 				return fail("VALIDATION_ERROR", "模板 ID 重复")
 			}

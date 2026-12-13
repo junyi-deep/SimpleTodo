@@ -21,7 +21,7 @@ func syncReminder(tx *sql.Tx, t Task, now int64) error {
 	if *t.RemindAt < now-24*int64(time.Hour/time.Millisecond) {
 		state = "expired"
 	}
-	_, err := tx.Exec(`INSERT INTO notification_jobs(id,source_type,source_id,generation,cycle_key,fire_at,state,title) VALUES(?,'task',?,?,?,?,?,?) ON CONFLICT(source_type,source_id,generation,cycle_key) DO UPDATE SET title=excluded.title,state=CASE WHEN notification_jobs.state='cancelled' AND excluded.fire_at>? THEN excluded.state ELSE notification_jobs.state END`, ID(), t.ID, t.ReminderGeneration, "once", *t.RemindAt, state, t.Title, now)
+	_, err := tx.Exec(`INSERT INTO notification_jobs(id,source_type,source_id,generation,cycle_key,fire_at,state,title) VALUES(?,'task',?,?,?,?,?,?) ON CONFLICT(source_type,source_id,generation,cycle_key) DO UPDATE SET title=excluded.title,fire_at=excluded.fire_at,state=CASE WHEN notification_jobs.state='cancelled' AND excluded.fire_at>? THEN excluded.state ELSE notification_jobs.state END`, ID(), t.ID, t.ReminderGeneration, "once", *t.RemindAt, state, t.Title, now)
 	return err
 }
 func ruleScan(s scanner) (r Rule, err error) {
@@ -109,7 +109,7 @@ func cloneTree(template []Task, date, series, rule string, now int64, keepStatus
 	}
 	var eligible func(Task, map[string]bool) bool
 	eligible = func(t Task, seen map[string]bool) bool {
-		if t.ParentID == nil || date == "" || !enforceBounds {
+		if carryCompleted || t.ParentID == nil || date == "" || !enforceBounds {
 			return true
 		}
 		if seen[t.ID] {
@@ -129,7 +129,12 @@ func cloneTree(template []Task, date, series, rule string, now int64, keepStatus
 	ids := map[string]string{}
 	for _, t := range template {
 		if eligible(t, map[string]bool{}) {
-			ids[t.ID] = ID()
+			if carryCompleted && series != "" {
+				initPlan(&t)
+				ids[t.ID] = occurrenceID(date, rule, t.LogicalID)
+			} else {
+				ids[t.ID] = ID()
+			}
 		}
 	}
 	var rootID string
@@ -143,12 +148,22 @@ func cloneTree(template []Task, date, series, rule string, now int64, keepStatus
 		if ids[old.ID] == "" {
 			continue
 		}
+		initPlan(&old)
 		t := old
 		t.ID = ids[old.ID]
 		t.RootID = rootID
 		t.Version = 1
 		retainedCompletion := carryCompleted && series != "" && old.ParentID != nil && old.Status == "completed"
-		if !retainedCompletion {
+		if carryCompleted {
+			t.Version = old.Version
+		} else if series == "" {
+			t.LogicalID = t.ID
+			t.FollowParent = false
+			t.ExtendedUntil = nil
+			t.PlannedEnd = nil
+			t.EndAt = nil
+		}
+		if !carryCompleted {
 			t.CreatedAt = now
 			t.UpdatedAt = now
 		}
@@ -272,10 +287,9 @@ func (e *Engine) repeatTx(tx *sql.Tx, req RepeatRequest, m map[string]Task) erro
 			return err
 		}
 	}
-	r.Template = []Task{}
-	for _, t := range m {
-		r.Template = append(r.Template, t)
-	}
+	initPlan(&root)
+	m[root.ID] = root
+	r.Template = sortedTree(m)
 	d, _ := time.Parse("2006-01-02", r.From)
 	r.GeneratedThrough = d.AddDate(0, 0, -1).Format("2006-01-02")
 	if err = putRule(tx, r); err != nil {
@@ -378,9 +392,10 @@ func (e *Engine) EnsureThrough(end string) error {
 				last = date
 				if ruleMatches(r, d) {
 					var count int
-					er = tx.QueryRow("SELECT count(*) FROM tasks WHERE parent_id IS NULL AND series_id=? AND occurrence_date=?", r.SeriesID, date).Scan(&count)
+					er = tx.QueryRow("SELECT count(*) FROM tasks WHERE parent_id IS NULL AND series_id=? AND (occurrence_date=? OR planned_date=?)", r.SeriesID, date, date).Scan(&count)
 					if er == nil && count == 0 {
 						m := cloneTree(r.Template, date, r.SeriesID, r.ID, e.now().UnixMilli(), false, e.location(), r.Frequency == "daily", e.periodModel && r.Frequency == "daily")
+						e.inheritPlans(m)
 						er = validateTree(m)
 						if er == nil {
 							for _, t := range m {
@@ -408,7 +423,7 @@ func (e *Engine) EnsureThrough(end string) error {
 			if er == nil {
 				_, er = tx.Exec("UPDATE repeat_rules SET generated_through=? WHERE id=?", last, r.ID)
 			}
-			if er == nil {
+			if er == nil && nodes > 0 {
 				er = revisionTx(tx)
 			}
 			if er != nil {
@@ -504,7 +519,11 @@ func (e *Engine) Tick() error {
 		if err != nil {
 			return err
 		}
-		if err := e.EnsureThrough(now.AddDate(0, 0, 7).Format("2006-01-02")); err != nil {
+		through := now.AddDate(0, 0, 7).Format(time.DateOnly)
+		if e.periodModel {
+			through = day
+		}
+		if err := e.EnsureThrough(through); err != nil {
 			return err
 		}
 		if err := e.DailyBackup(); err != nil {
@@ -664,6 +683,9 @@ func (e *Engine) FocusAction(action string, minutes int, taskID *string) (*Focus
 		}
 		title := "自由专注"
 		if taskID != nil {
+			if err = e.materializeTx(tx, *taskID); err != nil {
+				return nil, err
+			}
 			if err = tx.QueryRow("SELECT title FROM tasks WHERE id=? AND parent_id IS NULL AND status<>'skipped'", *taskID).Scan(&title); err != nil {
 				return nil, fail("NOT_FOUND", "关联任务不存在")
 			}
@@ -876,15 +898,15 @@ func (e *Engine) advanceCountdowns(now time.Time) error {
 	return nil
 }
 func sortedTree(m map[string]Task) []Task {
-	out := []Task{}
-	var visit func(*string)
-	visit = func(parent *string) {
-		ss := []Task{}
-		for _, t := range m {
-			if (parent == nil && t.ParentID == nil) || (parent != nil && t.ParentID != nil && *parent == *t.ParentID) {
-				ss = append(ss, t)
-			}
-		}
+	children := make(map[string][]Task)
+	for _, t := range m {
+		key := val(t.ParentID)
+		children[key] = append(children[key], t)
+	}
+	out := make([]Task, 0, len(m))
+	var visit func(string)
+	visit = func(key string) {
+		ss := children[key]
 		sort.Slice(ss, func(i, j int) bool {
 			if ss[i].Order == ss[j].Order {
 				return ss[i].ID < ss[j].ID
@@ -893,10 +915,10 @@ func sortedTree(m map[string]Task) []Task {
 		})
 		for _, t := range ss {
 			out = append(out, t)
-			visit(ptr(t.ID))
+			visit(t.ID)
 		}
 	}
-	visit(nil)
+	visit("")
 	return out
 }
 

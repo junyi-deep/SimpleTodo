@@ -4,13 +4,11 @@ import { ref, computed, watch, onScopeDispose, nextTick } from "vue";
 import { api, listen, confirmAction } from "../api";
 import {
   dayString,
-  parseDay,
   type Task,
   type Tag,
   type Snapshot,
   type Boot,
   type Query,
-  type Rule,
 } from "../api/types";
 
 export const useTodo = defineStore("todo", () => {
@@ -35,7 +33,6 @@ export const useTodo = defineStore("todo", () => {
     selected = ref<string[]>([]),
     activeTask = ref(""),
     titleEditing = ref(""),
-    rules = ref<Rule[]>([]),
     tags = ref<Tag[]>([]),
     filterTags = ref<string[]>([]),
     sortMode = ref("manual"),
@@ -55,10 +52,17 @@ export const useTodo = defineStore("todo", () => {
   function isExpanded(t: Task) {
     return depthPreview.value !== null
       ? taskDepth(t) < expandDepth.value - 1
-      : (expansion.value[t.id] ?? taskDepth(t) < expandDepth.value - 1);
+      : (expansion.value[t.logicalId || t.id] ??
+          taskDepth(t) < expandDepth.value - 1);
   }
   function saveExpansion(patch: Record<string, boolean>) {
-    expansion.value = { ...expansion.value, ...patch };
+    const keys = Object.fromEntries(
+      Object.entries(patch).map(([id, open]) => [
+        taskMap.value.get(id)?.logicalId || id,
+        open,
+      ]),
+    );
+    expansion.value = { ...expansion.value, ...keys };
     expansionQueue = expansionQueue
       .catch(() => {})
       .then(() => api("SaveTaskExpansion", patch));
@@ -87,11 +91,12 @@ export const useTodo = defineStore("todo", () => {
   const filterView = computed(() => (view.value === "inbox" ? "inbox" : "day"));
   let tagFilterSaving = 0;
   watch(
-    () => [
-      filterView.value,
-      boot.value?.settings[filterView.value + "FilterTags"],
-    ],
+    [view, () => boot.value?.settings[filterView.value + "FilterTags"]],
     () => {
+      if (view.value === "month") {
+        filterTags.value = [];
+        return;
+      }
       if (tagFilterSaving) return;
       try {
         filterTags.value = JSON.parse(
@@ -104,6 +109,7 @@ export const useTodo = defineStore("todo", () => {
     { immediate: true },
   );
   async function setTagFilters(ids: string[]) {
+    selected.value = [];
     filterTags.value = ids;
     tagFilterSaving++;
     try {
@@ -137,20 +143,6 @@ export const useTodo = defineStore("todo", () => {
     let list = snapshot.value.tasks.filter(
       (t) => !t.parentId && t.status !== "skipped",
     );
-    if (view.value === "inbox") {
-      const grouped = new Map<string, Task>(),
-        today = boot.value?.today || dayString(new Date());
-      const score = (t: Task) =>
-        Math.abs(
-          parseDay(t.date || today).getTime() - parseDay(today).getTime(),
-        );
-      for (const t of list) {
-        const id = t.seriesId || t.id,
-          old = grouped.get(id);
-        if (!old || score(t) < score(old)) grouped.set(id, t);
-      }
-      list = [...grouped.values()];
-    }
     if (hideCompleted.value)
       list = list.filter((t) => t.status !== "completed");
 
@@ -197,13 +189,6 @@ export const useTodo = defineStore("todo", () => {
     try {
       const result = await api<Snapshot>("Query", query.value);
       if (current === request) {
-        if (
-          result.tasks.some(
-            (t) => t.ruleId && !rules.value.some((r) => r.id === t.ruleId),
-          )
-        )
-          rules.value = await api<Rule[]>("Rules");
-        if (current !== request) return;
         snapshot.value = result;
         const ids = new Set(result.tasks.map((t) => t.id));
         selected.value = selected.value.filter((id) => ids.has(id));
@@ -222,7 +207,7 @@ export const useTodo = defineStore("todo", () => {
       boot.value.warnings?.find((w) => w.startsWith("上次自动升级")) || "";
     if (warning && warning !== lastInstallWarning) inform(warning);
     lastInstallWarning = warning;
-    rules.value = boot.value.startupError ? [] : await api<Rule[]>("Rules");
+
     tags.value = boot.value.startupError ? [] : await api<Tag[]>("Tags");
     const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     if (
@@ -305,28 +290,10 @@ export const useTodo = defineStore("todo", () => {
     afterId?: string,
   ) {
     const root = parent ? taskMap.value.get(parent.rootId) : undefined;
-    const scheduled =
-      plannedDate ??
-      root?.date ??
-      (view.value === "inbox" ? boot.value?.today || date.value : date.value);
-    const now = new Date(),
-      start =
-        scheduled && scheduled !== dayString(now)
-          ? new Date(
-              scheduled +
-                "T" +
-                String(now.getHours()).padStart(2, "0") +
-                ":" +
-                String(now.getMinutes()).padStart(2, "0"),
-            ).getTime()
-          : now.getTime(),
-      finish = new Date(start);
-    finish.setHours(23, 59, 59, 999);
     return run(() =>
       api<Task[]>("Create", {
         commandId: crypto.randomUUID(),
         title,
-        span: { start, end: finish.getTime() },
         afterId,
         date:
           plannedDate !== undefined
@@ -457,26 +424,6 @@ export const useTodo = defineStore("todo", () => {
     ids.splice(at, 0, source.id);
     return run(() => api("Reorder", ids, snapshot.value.revision));
   }
-  function repeatSummary(t: Task) {
-    const r = rules.value.find((r) => r.id === t.ruleId);
-    if (!r) return "重复任务";
-    const unit =
-      r.frequency === "daily" ? "天" : r.frequency === "weekly" ? "周" : "月";
-    let text =
-      r.interval === 1
-        ? { daily: "每天", weekly: "每周", monthly: "每月" }[r.frequency] ||
-          "重复"
-        : `每 ${r.interval} ${unit}`;
-    if (r.frequency === "weekly")
-      text +=
-        " " +
-        [...r.weekdays]
-          .sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7))
-          .map((n) => "周" + "日一二三四五六"[n])
-          .join("、");
-    if (r.frequency === "monthly") text += ` ${r.monthDay} 日`;
-    return text + (r.until ? ` · 至 ${r.until}` : " · 持续重复");
-  }
   async function remove(t: Task) {
     return run(() => api("Delete", command(t)));
   }
@@ -501,6 +448,13 @@ export const useTodo = defineStore("todo", () => {
           clearTimeout(refreshTimer);
           refreshTimer = setTimeout(() => {
             void load();
+            const queue = expansionQueue;
+            void queue
+              .then(() => api<Record<string, boolean>>("TaskExpansion"))
+              .then((states) => {
+                if (queue === expansionQueue) expansion.value = states;
+              })
+              .catch((e) => (error.value = message(e)));
             void metadata().catch((e) => (error.value = message(e)));
           }, 100);
         }),
@@ -540,7 +494,7 @@ export const useTodo = defineStore("todo", () => {
     showRecurring,
     setFilter,
     reorderRoot,
-    repeatSummary,
+
     sortMode,
     expandDepth,
     depthPreview,

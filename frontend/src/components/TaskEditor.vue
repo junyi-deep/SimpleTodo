@@ -4,6 +4,7 @@ import { X, CalendarDays, Bell, AlignLeft } from "lucide-vue-next";
 import CustomSelect from "./CustomSelect.vue";
 import { api, confirmAction } from "../api";
 import { useTodo } from "../stores/todo";
+import { localMinute as local, useTaskTime } from "../composables/taskTime";
 import type { Task } from "../api/types";
 import { registerEditorGuard } from "../composables/editorGuard";
 import { restoreDialogFocus } from "../composables/dialogFocus";
@@ -20,18 +21,17 @@ const props = defineProps<{ task: Task; embedded?: boolean }>(),
   version = ref(
     s.taskMap.get(props.task.rootId)?.version || props.task.version,
   );
-function local(ms: number) {
-  const d = new Date(ms);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}T${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-}
-const start = ref(local(props.task.startAt || props.task.createdAt)),
-  end = ref(props.task.endAt ? local(props.task.endAt) : ""),
-  reminder = ref(props.task.remindAt ? local(props.task.remindAt) : "");
+const { start, end, follow, span, spanChanged, valid } = useTaskTime(
+  props.task,
+);
+const originalReminder = props.task.remindAt ? local(props.task.remindAt) : "";
+const reminder = ref(originalReminder);
 const state = () =>
   JSON.stringify([
     title.value,
     description.value,
     postpone.value,
+    follow.value,
     start.value,
     end.value,
     reminder.value,
@@ -54,30 +54,13 @@ async function cancel() {
   if (await canLeave()) emit("close");
 }
 async function save(addChild = false) {
-  const originalStart = props.task.startAt || props.task.createdAt;
-  const a =
-      start.value === local(originalStart)
-        ? originalStart
-        : new Date(start.value).getTime(),
-    b = end.value
-      ? props.task.endAt && end.value === local(props.task.endAt)
-        ? props.task.endAt
-        : new Date(end.value).getTime()
-      : null;
-  if (
-    !title.value.trim() ||
-    !Number.isFinite(a) ||
-    (b !== null && (!Number.isFinite(b) || b < a))
-  ) {
+  if (!title.value.trim() || !valid.value) {
     error.value = "请填写标题和有效的起止时间";
     return;
   }
   busy.value = true;
   error.value = "";
   try {
-    const spanChanged =
-      start.value !== local(props.task.startAt || props.task.createdAt) ||
-      end.value !== (props.task.endAt ? local(props.task.endAt) : "");
     await api("Update", {
       ...s.command(props.task),
       expectedVersion: version.value,
@@ -86,9 +69,14 @@ async function save(addChild = false) {
       date: props.task.date,
       color: "none",
       postpone: postpone.value,
-      remindAt: reminder.value ? new Date(reminder.value).getTime() : null,
+      remindAt:
+        reminder.value === originalReminder
+          ? props.task.remindAt
+          : reminder.value
+            ? new Date(reminder.value).getTime()
+            : null,
       reminderTime: reminder.value ? reminder.value.slice(11, 16) : null,
-      span: spanChanged ? { start: a, end: b } : null,
+      span: spanChanged.value ? span.value : null,
     });
     if (reminder.value) await s.requestNotifications();
     initial = state();
@@ -157,7 +145,10 @@ async function rebase() {
           maxlength="20000"
         />
       </label>
-      <div class="form-grid">
+      <label class="plan-follow" v-if="task.parentId"
+        ><input type="checkbox" v-model="follow" />跟随父任务时间</label
+      >
+      <div class="form-grid" v-if="!follow">
         <label class="field"
           ><span><CalendarDays :size="14" />开始时间</span
           ><input
@@ -174,7 +165,13 @@ async function rebase() {
             :min="start"
         /></label>
       </div>
-      <p class="muted small">任务完成后会记录结束时间，并停止后续安排。</p>
+      <p v-if="!follow" class="muted small">
+        {{
+          task.parentId
+            ? "独立时间仅在父任务的日期范围内生效。"
+            : "留空结束时间，任务将持续显示到完成。"
+        }}
+      </p>
       <template v-if="!task.parentId"
         ><label class="field"
           ><span>自动延期</span
@@ -191,13 +188,19 @@ async function rebase() {
             aria-label="提醒时间" /></label
       ></template>
       <p class="muted small">
-        创建：{{ new Date(task.createdAt).toLocaleString("zh-CN") }}<br />更新：{{
-          new Date(task.updatedAt).toLocaleString("zh-CN")
+        创建：{{ new Date(task.createdAt).toLocaleString("zh-CN")
+        }}<br />更新：{{ new Date(task.updatedAt).toLocaleString("zh-CN")
         }}<template v-if="task.completedAt"
           ><br />完成：{{
             new Date(task.completedAt).toLocaleString("zh-CN")
           }}</template
         >
+      </p>
+      <p
+        class="plan-extension"
+        v-if="task.status === 'pending' && task.extendedUntil && !spanChanged"
+      >
+        已自动延期至 {{ local(task.extendedUntil).replace("T", " ") }}
       </p>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <div v-if="error.includes('CONFLICT')" class="inline-actions">

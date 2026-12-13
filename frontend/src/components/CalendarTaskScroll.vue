@@ -69,13 +69,20 @@ function key(event: KeyboardEvent) {
     scrollTo(top.value + steps[event.key]);
   }
 }
+let frame = 0;
 onMounted(() => {
-  observer = new ResizeObserver(measure);
+  observer = new ResizeObserver(() => {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(measure);
+  });
   if (viewport.value) observer.observe(viewport.value);
   if (content.value) observer.observe(content.value);
   measure();
 });
-onUnmounted(() => observer?.disconnect());
+onUnmounted(() => {
+  observer?.disconnect();
+  cancelAnimationFrame(frame);
+});
 </script>
 <template>
   <div class="calendar-task-viewport" :class="{ 'has-overflow': maximum > 1 }">

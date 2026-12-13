@@ -8,6 +8,12 @@ import (
 )
 
 type Task struct {
+	LogicalID     string    `json:"logicalId"`
+	PlannedEnd    *int64    `json:"plannedEnd"`
+	ExtendedUntil *int64    `json:"extendedUntil"`
+	FollowParent  bool      `json:"followParent"`
+	Progress      *Progress `json:"progress,omitempty"`
+
 	StartAt            int64    `json:"startAt"`
 	EndAt              *int64   `json:"endAt"`
 	TagIDs             []string `json:"tagIds"`
@@ -35,6 +41,11 @@ type Task struct {
 	CreatedAt          int64    `json:"createdAt"`
 	UpdatedAt          int64    `json:"updatedAt"`
 }
+type Progress struct {
+	Done   int `json:"done"`
+	Total  int `json:"total"`
+	Hidden int `json:"hidden"`
+}
 type Query struct {
 	View  string `json:"view"`
 	Date  string `json:"date"`
@@ -49,8 +60,9 @@ type Snapshot struct {
 	Truncated bool           `json:"truncated"`
 }
 type TaskSpan struct {
-	Start int64  `json:"start"`
-	End   *int64 `json:"end"`
+	FollowParent bool   `json:"followParent,omitempty"`
+	Start        int64  `json:"start"`
+	End          *int64 `json:"end"`
 }
 type Command struct {
 	TargetVersion   string    `json:"targetVersion,omitempty"`

@@ -11,6 +11,8 @@ import { useTodo } from "../stores/todo";
 import type { Task } from "../api/types";
 const props = defineProps<{
   roots: Task[];
+  keyword?: string;
+  matches?: Set<string>;
   date: string | null;
   editing?: string;
   batch?: boolean;
@@ -106,6 +108,8 @@ onUnmounted(() => {
         <div class="selectable-root">
           <TaskTree
             :root="t"
+            :keyword="keyword"
+            :matches="matches"
             :batch="batch"
             :peers="roots"
             :editing="editing"
@@ -143,7 +147,19 @@ onUnmounted(() => {
       <Plus :size="17" />
     </button>
     <p v-if="!roots.length && !s.loading" class="compact-empty">
-      点击加号，记下第一件要做的事。
+      {{
+        matches
+          ? "没有匹配的任务，试试其他关键词或筛选条件。"
+          : s.hideCompleted &&
+              s.snapshot.tasks.some(
+                (t) =>
+                  !t.parentId &&
+                  t.status === "completed" &&
+                  (!date || t.date === date),
+              )
+            ? "没有待办，已完成的任务已隐藏。"
+            : "点击加号，记下第一件要做的事。"
+      }}
     </p>
     <p v-if="s.loading" class="compact-empty">正在读取…</p>
     <button

@@ -49,6 +49,9 @@ func (e *Engine) Nest(c Command, revision string) ([]Task, error) {
 	if c.ParentID == nil || *c.ParentID == c.ID {
 		return nil, fail("VALIDATION_ERROR", "不能移动到自身")
 	}
+	if err = e.materializeTx(tx, c.RootID, *c.ParentID); err != nil {
+		return nil, err
+	}
 	source, err := treeTx(tx, c.RootID)
 	if err != nil {
 		return nil, err
@@ -123,10 +126,19 @@ func (e *Engine) Nest(c Command, revision string) ([]Task, error) {
 				}
 				if t.EndAt != nil {
 					t.EndAt = ptr(time.UnixMilli(*t.EndAt).In(e.location()).AddDate(0, 0, days).UnixMilli())
+					if t.PlannedEnd != nil {
+						t.PlannedEnd = ptr(time.UnixMilli(*t.PlannedEnd).In(e.location()).AddDate(0, 0, days).UnixMilli())
+					}
+					if t.ExtendedUntil != nil {
+						t.ExtendedUntil = ptr(time.UnixMilli(*t.ExtendedUntil).In(e.location()).AddDate(0, 0, days).UnixMilli())
+					}
 				}
 			}
 			t.RootID = targetRoot
 			if id == c.ID {
+				if t.ParentID == nil && e.periodModel {
+					t.FollowParent = true
+				}
 				t.ParentID = c.ParentID
 				t.Description = nil
 				t.Date = nil
@@ -150,6 +162,7 @@ func (e *Engine) Nest(c Command, revision string) ([]Task, error) {
 	}
 	reorder(target, c.ID, c.BeforeID)
 	e.aggregate(source, now)
+	e.inheritPlans(target)
 	e.aggregate(target, now)
 	if targetRoot != c.RootID {
 		if _, err = e.reconcileCompletionTx(tx, previous, source, c.RootID); err != nil {
