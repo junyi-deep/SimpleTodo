@@ -5,6 +5,7 @@ import { api, confirmAction } from "../api";
 import { useTodo } from "../stores/todo";
 import { localMinute as local, useTaskTime } from "../composables/taskTime";
 import type { Task } from "../api/types";
+import ReminderShift from "./ReminderShift.vue";
 import CustomSelect from "./CustomSelect.vue";
 import { registerEditorGuard } from "../composables/editorGuard";
 import { restoreDialogFocus } from "../composables/dialogFocus";
@@ -150,6 +151,7 @@ async function save() {
         >
           已自动延期至 {{ local(task.extendedUntil).replace("T", " ") }}
         </p>
+        <ReminderShift :task="task" :start="start" :end="end" />
         <p v-if="error" class="error" role="alert">{{ error }}</p>
       </div>
       <footer class="dialog-footer">

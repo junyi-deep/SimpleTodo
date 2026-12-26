@@ -2,9 +2,9 @@ package todo
 
 import (
 	"database/sql"
-	"encoding/json"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -35,7 +35,11 @@ func tagColor(color string) string {
 func (e *Engine) Tags() ([]Tag, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	rows, err := e.db.Query("SELECT id,name,sort_order,color FROM tags ORDER BY sort_order,id")
+	return readTags(e.db)
+}
+
+func readTags(db detailReader) ([]Tag, error) {
+	rows, err := db.Query("SELECT id,name,sort_order,color FROM tags ORDER BY sort_order,id")
 	if err != nil {
 		return nil, err
 	}
@@ -51,6 +55,19 @@ func (e *Engine) Tags() ([]Tag, error) {
 	return out, rows.Err()
 }
 func (e *Engine) SaveTags(tags []Tag) error {
+	return e.saveTags(tags, nil)
+}
+
+// Updating the whole catalog from an old window must never delete a tag
+// created by another window. Compare just the catalog, not unrelated tasks.
+func (e *Engine) SaveTagsIfCurrent(tags, expected []Tag) error {
+	if expected == nil {
+		return fail("VALIDATION_ERROR", "请先读取标签列表")
+	}
+	return e.saveTags(tags, expected)
+}
+
+func (e *Engine) saveTags(tags, expected []Tag) error {
 	if len(tags) > 200 {
 		return fail("VALIDATION_ERROR", "最多200个标签")
 	}
@@ -61,7 +78,15 @@ func (e *Engine) SaveTags(tags []Tag) error {
 		return err
 	}
 	defer tx.Rollback()
+	current, er := readTags(tx)
+	if er != nil {
+		return er
+	}
+	if expected != nil && !slices.Equal(current, expected) {
+		return fail("CONFLICT", "标签已在其他窗口更改，请先重新加载标签")
+	}
 	names := map[string]bool{}
+	updatedNames := map[string]string{}
 	for _, t := range tags {
 		if t.Color != "" && !tagColorPattern.MatchString(t.Color) {
 			return fail("VALIDATION_ERROR", "标签颜色须为六位十六进制颜色")
@@ -85,6 +110,7 @@ func (e *Engine) SaveTags(tags []Tag) error {
 			t.ID = ID()
 		}
 		seen[t.ID] = true
+		updatedNames[t.ID] = t.Name
 		if t.Color == "" {
 			_ = tx.QueryRow("SELECT color FROM tags WHERE id=?", t.ID).Scan(&t.Color)
 		}
@@ -92,93 +118,41 @@ func (e *Engine) SaveTags(tags []Tag) error {
 			return fail("VALIDATION_ERROR", "标签名称不能重复")
 		}
 	}
-	rows, err := tx.Query("SELECT id FROM tags")
-	if err != nil {
-		return err
-	}
-	remove := []string{}
-	for rows.Next() {
-		var id string
-		rows.Scan(&id)
-		if !seen[id] {
-			remove = append(remove, id)
+	removed := map[string]string{}
+	renamed := map[string]string{}
+	for _, tag := range current {
+		name := updatedNames[tag.ID]
+		if name != tag.Name {
+			renamed[tag.Name] = name
+		}
+		if !seen[tag.ID] {
+			removed[tag.ID] = ""
 		}
 	}
-	rows.Close()
-	for _, id := range remove {
+	if len(renamed) > 0 {
+		if err = retargetTagReferences(tx, &TagMerge{}, true, removed, renamed); err != nil {
+			return err
+		}
+	}
+	for id := range removed {
+		if _, err = tx.Exec("UPDATE notes SET version=version+1 WHERE id IN (SELECT note_id FROM note_tags WHERE tag_id=?)", id); err != nil {
+			return err
+		}
 		if _, err = tx.Exec("DELETE FROM tags WHERE id=?", id); err != nil {
 			return err
 		}
 	}
-	if len(remove) > 0 {
-		rs, er := tx.Query("SELECT " + columns + " FROM tasks WHERE tags_json<>'[]'")
-		if er != nil {
-			return er
+	if len(removed) > 0 {
+		// Use the catalog to remove obsolete IDs without loading every tree.
+		// A changed child also invalidates an editor on its root.
+		if _, err = tx.Exec(`UPDATE tasks SET version=version+1 WHERE parent_id IS NULL AND id IN (
+		 SELECT root_id FROM tasks WHERE tags_json<>'[]' AND EXISTS(SELECT 1 FROM json_each(tags_json) WHERE value NOT IN (SELECT id FROM tags)))`); err != nil {
+			return err
 		}
-		tasks, er := readTasks(rs)
-		if er != nil {
-			return er
-		}
-		roots := map[string]bool{}
-		changed := map[string]bool{}
-		keep := func(ids []string) []string {
-			out := []string{}
-			for _, id := range ids {
-				if seen[id] {
-					out = append(out, id)
-				}
-			}
-			return out
-		}
-		for _, t := range tasks {
-			ids := keep(t.TagIDs)
-			if len(ids) != len(t.TagIDs) {
-				t.TagIDs = ids
-				t.UpdatedAt = e.now().UnixMilli()
-				t.Version++
-				if er = putTask(tx, t); er != nil {
-					return er
-				}
-				changed[t.ID] = true
-				roots[t.RootID] = true
-			}
-		}
-		for root := range roots {
-			if !changed[root] {
-				if _, er = tx.Exec("UPDATE tasks SET version=version+1 WHERE id=?", root); er != nil {
-					return er
-				}
-			}
-		}
-		rules, er := allRules(tx)
-		if er != nil {
-			return er
-		}
-		for _, r := range rules {
-			dirty := false
-			for i := range r.Template {
-				ids := keep(r.Template[i].TagIDs)
-				if len(ids) != len(r.Template[i].TagIDs) {
-					r.Template[i].TagIDs = ids
-					dirty = true
-				}
-			}
-			if dirty {
-				if er = putRule(tx, r); er != nil {
-					return er
-				}
-			}
-		}
-		for _, key := range []string{"dayFilterTags", "inboxFilterTags"} {
-			var raw string
-			if er = tx.QueryRow("SELECT value_json FROM settings WHERE key=?", key).Scan(&raw); er == nil {
-				var ids []string
-				_ = json.Unmarshal([]byte(raw), &ids)
-				data, _ := json.Marshal(keep(ids))
-				if _, er = tx.Exec("UPDATE settings SET value_json=?,version=version+1 WHERE key=?", string(data), key); er != nil {
-					return er
-				}
-			}
+		if _, err = tx.Exec(`UPDATE tasks SET version=version+(parent_id IS NOT NULL),
+		 tags_json=(SELECT json_group_array(value) FROM json_each(tasks.tags_json) WHERE value IN (SELECT id FROM tags))
+		 WHERE tags_json<>'[]' AND EXISTS(SELECT 1 FROM json_each(tags_json) WHERE value NOT IN (SELECT id FROM tags))`); err != nil {
+			return err
 		}
 	}
 	if err = revisionTx(tx); err != nil {
@@ -194,23 +168,9 @@ func (e *Engine) SetTaskTags(c Command, ids []string) ([]Task, error) {
 	if len(ids) > 200 {
 		return nil, fail("VALIDATION_ERROR", "标签过多")
 	}
-	tags, err := e.Tags()
-	if err != nil {
-		return nil, err
-	}
-	valid := map[string]bool{}
-	for _, t := range tags {
-		valid[t.ID] = true
-	}
-	seen := map[string]bool{}
-	for _, id := range ids {
-		if !valid[id] || seen[id] {
-			return nil, fail("VALIDATION_ERROR", "标签已变化，请重新选择")
-		}
-		seen[id] = true
-	}
 	ids = append([]string(nil), ids...)
 	sort.Strings(ids)
+	c.TagIDs = ids
 	return e.mutate(c, "tags", func(m map[string]Task, now int64) error {
 		t, ok := m[c.ID]
 		if !ok {

@@ -16,13 +16,20 @@ type Calendar struct {
 	Source string `json:"source"`
 }
 type Event struct {
-	ID         string `json:"id"`
-	CalendarID string `json:"calendarId"`
-	Title      string `json:"title"`
-	Location   string `json:"location"`
-	Start      int64  `json:"start"`
-	End        int64  `json:"end"`
-	AllDay     bool   `json:"allDay"`
+	ID          string `json:"id"`
+	CalendarID  string `json:"calendarId"`
+	Title       string `json:"title"`
+	Location    string `json:"location"`
+	Start       int64  `json:"start"`
+	End         int64  `json:"end"`
+	AllDay      bool   `json:"allDay"`
+	StableID    string `json:"stableId,omitempty"`
+	Zone        string `json:"zone,omitempty"`
+	OriginStart string `json:"originStart,omitempty"`
+	OriginEnd   string `json:"originEnd,omitempty"`
+	Day         string `json:"day,omitempty"`
+	Until       string `json:"until,omitempty"`
+	Free        bool   `json:"free,omitempty"`
 }
 type Result struct {
 	Calendars []Calendar `json:"calendars"`

@@ -7,7 +7,7 @@ import (
 )
 
 // UpgradeTaskPeriods runs only at application upgrade/import boundaries. History
-// and completed snapshots stay intact; pending unscheduled tasks gain daily spans.
+// and completed snapshots stay intact; only explicitly scheduled tasks gain daily spans.
 func (e *Engine) UpgradeTaskPeriods() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -43,7 +43,7 @@ func (e *Engine) UpgradeTaskPeriods() error {
 			return err
 		}
 	}
-	rows, err := tx.Query("SELECT " + columns + " FROM tasks WHERE parent_id IS NULL AND series_id IS NULL AND status='pending'")
+	rows, err := tx.Query("SELECT " + columns + " FROM tasks WHERE parent_id IS NULL AND series_id IS NULL AND planned_date IS NOT NULL AND status='pending'")
 	if err != nil {
 		return err
 	}
@@ -55,10 +55,6 @@ func (e *Engine) UpgradeTaskPeriods() error {
 		m, er := treeTx(tx, root.ID)
 		if er != nil {
 			return er
-		}
-		if root.Date == nil {
-			root.Date = ptr(time.UnixMilli(root.CreatedAt).In(e.location()).Format("2006-01-02"))
-			m[root.ID] = root
 		}
 		var until *string
 		if root.EndAt != nil {
@@ -174,6 +170,21 @@ func (e *Engine) extendDailySpansTx(tx *sql.Tx, global string) (bool, error) {
 	}
 	changed := false
 	day := today(e.localNow())
+	target := e.localNow()
+	var workdays bool
+	if err = tx.QueryRow("SELECT value_json='true' FROM settings WHERE key='rollWorkdays'").Scan(&workdays); err != nil {
+		return false, err
+	}
+	var calendar workCalendar
+	if workdays {
+		if calendar, err = readWorkCalendar(tx); err != nil {
+			return false, err
+		}
+		target, err = calendar.next(target)
+		if err != nil {
+			return false, err
+		}
+	}
 	for _, r := range rules {
 		if r.Frequency != "daily" || r.Until == nil || *r.Until >= day {
 			continue
@@ -202,16 +213,24 @@ func (e *Engine) extendDailySpansTx(tx *sql.Tx, global string) (bool, error) {
 		if root.Status != "pending" || val(root.Postpone) == "off" || val(root.Postpone) != "on" && global != "true" {
 			continue
 		}
-		now := e.localNow()
+		now := target
 		end := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, e.location()).UnixMilli() - 1
+		if err = recordPlanChange(tx, root.LogicalID, "auto", effectiveEnd(root), &end, e.now().UnixMilli()); err != nil {
+			return false, err
+		}
 		root.ExtendedUntil = &end
 		root.EndAt = &end
 		root.Version++
 		tree[root.ID] = root
 		e.inheritPlans(tree)
 		previousEnd := *r.Until
-		r.Until = &day
+		r.Until = ptr(today(target))
 		r.Template = sortedTree(tree)
+		if workdays {
+			if err = e.reserveRestDays(tx, calendar, r, previousEnd, *r.Until); err != nil {
+				return false, err
+			}
+		}
 		if err = putRule(tx, r); err != nil {
 			return false, err
 		}

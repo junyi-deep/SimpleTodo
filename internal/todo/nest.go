@@ -91,6 +91,9 @@ func (e *Engine) Nest(c Command, revision string) ([]Task, error) {
 		return nil, fail("VALIDATION_ERROR", "不能移动到自身或后代")
 	}
 	now := e.now().UnixMilli()
+	if err = recordChangeTx(tx, "移动层级", []string{c.RootID, targetRoot}, nil, now); err != nil {
+		return nil, err
+	}
 	var marker *Task
 	if targetRoot != c.RootID {
 		if node.ParentID == nil && node.Status == "skipped" {
@@ -110,6 +113,9 @@ func (e *Engine) Nest(c Command, revision string) ([]Task, error) {
 			marker = &tomb
 		}
 		if text := strings.TrimSpace(val(node.Description)); text != "" {
+			if err = moveDescriptionTx(tx, node, now); err != nil {
+				return nil, err
+			}
 			root := target[targetRoot]
 			root.Description = ptr(strings.TrimSpace(val(root.Description) + "\n\n" + node.Title + "\n" + text))
 			target[targetRoot] = root

@@ -5,6 +5,7 @@ go 1.26.0
 require (
 	github.com/gofrs/flock v0.12.1
 	github.com/mattn/go-ieproxy v0.0.12
+	github.com/mozillazg/go-pinyin v0.20.0
 	github.com/wailsapp/wails/v3 v3.0.0-beta.33
 	golang.org/x/sys v0.48.0
 	modernc.org/sqlite v1.46.1

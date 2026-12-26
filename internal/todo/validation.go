@@ -96,10 +96,21 @@ func validateExchange(d Transfer) error {
 			}
 		}
 	}
+	for logical, r := range d.ReminderRules {
+		task, ok := tasks[r.TaskID]
+		if !ok || logical != reminderKey(task) || r.FireAt <= 0 || r.Generation <= 0 || r.Minutes < 0 || r.Minutes > 366*24*60 || !contains([]string{"once", "daily", "start", "end"}, r.Kind) {
+			return fail("VALIDATION_ERROR", "导入的提醒规则无效")
+		}
+		if r.Kind == "daily" {
+			if _, er := time.Parse("15:04", r.Clock); er != nil {
+				return fail("VALIDATION_ERROR", "每日提醒时刻无效")
+			}
+		}
+	}
 	ids := map[string]bool{}
 	active := 0
 	for _, f := range d.Focus {
-		if f.ID == "" || ids[f.ID] || !contains([]string{"running", "paused", "stopped", "completed"}, f.State) || f.Duration < 60 || f.Duration > 10800 || f.Remaining < 0 || f.Remaining > f.Duration {
+		if f.ID == "" || ids[f.ID] || !contains([]string{"running", "paused", "stopped", "completed"}, f.State) || f.Duration < 60 || f.Duration > 10800 || f.Remaining < 0 || f.Remaining > f.Duration || f.NetSeconds < 0 || f.NetSeconds > f.Duration || f.Away < 0 || f.Away > f.Duration {
 			return fail("VALIDATION_ERROR", "专注会话无效")
 		}
 		ids[f.ID] = true
@@ -107,8 +118,8 @@ func validateExchange(d Transfer) error {
 			active++
 		}
 		if f.TaskID != nil {
-			t, ok := tasks[*f.TaskID]
-			if !ok || t.ParentID != nil {
+			_, ok := tasks[*f.TaskID]
+			if !ok {
 				return fail("VALIDATION_ERROR", "专注引用无效任务")
 			}
 		}
@@ -118,7 +129,7 @@ func validateExchange(d Transfer) error {
 	}
 	ids = map[string]bool{}
 	for _, c := range d.Countdowns {
-		if c.ID == "" || ids[c.ID] || strings.TrimSpace(c.Name) == "" || len([]rune(c.Name)) > 500 || !contains([]string{"none", "daily", "weekly", "monthly"}, c.Frequency) || c.Offset < 0 || c.Offset > 86400 {
+		if c.ID == "" || ids[c.ID] || strings.TrimSpace(c.Name) == "" || len([]rune(c.Name)) > 500 || !validCountdownOptions(c) {
 			return fail("VALIDATION_ERROR", "事项倒计时无效")
 		}
 		ids[c.ID] = true
@@ -133,7 +144,7 @@ func validateExchange(d Transfer) error {
 	cycles := map[string]bool{}
 	for _, j := range d.Jobs {
 		key := fmt.Sprintf("%s/%s/%d/%s", j.SourceType, j.SourceID, j.Generation, j.CycleKey)
-		if j.ID == "" || ids[j.ID] || cycles[key] || !contains([]string{"task", "focus", "countdown"}, j.SourceType) || !contains([]string{"pending", "claimed", "submitted", "failed", "uncertain", "cancelled", "missed", "expired", "dismissed"}, j.State) {
+		if j.ID == "" || ids[j.ID] || cycles[key] || !contains([]string{"task", "focus", "countdown"}, j.SourceType) || !contains([]string{"pending", "claimed", "submitted", "failed", "uncertain", "cancelled", "missed", "expired", "dismissed", "quiet"}, j.State) {
 			return fail("VALIDATION_ERROR", "提醒记录无效或重复")
 		}
 		ids[j.ID] = true
@@ -153,6 +164,22 @@ func validateExchange(d Transfer) error {
 			}
 		}
 		switch k {
+		case "weekMode":
+			if !contains([]string{"monday", "sunday", "workweek"}, v) {
+				return fail("VALIDATION_ERROR", "无效周模式")
+			}
+		case "typeSize":
+			if !contains([]string{"normal", "medium", "large"}, v) {
+				return fail("VALIDATION_ERROR", "无效字号")
+			}
+		case "density":
+			if !contains([]string{"compact", "standard", "relaxed"}, v) {
+				return fail("VALIDATION_ERROR", "无效密度")
+			}
+		case "motionLevel":
+			if !contains([]string{"full", "light", "off"}, v) {
+				return fail("VALIDATION_ERROR", "无效动效")
+			}
 		case "expandDepth":
 			n, er := strconv.Atoi(v)
 			if er != nil || n < 1 || n > 5 {
@@ -170,7 +197,7 @@ func validateExchange(d Transfer) error {
 			if !contains([]string{"today", "pending"}, v) {
 				return fail("VALIDATION_ERROR", "浮窗视图无效")
 			}
-		case "dayShowCompleted", "inboxShowCompleted", "dayShowRecurring", "inboxShowRecurring", "autoPostpone", "completedBottom", "tabEntry", "sound", "miniPending", "edgeHide", "onboarding", "animation", "notificationPrompted", "showTags", "calendarShowChildren":
+		case "typingStars", "rollWorkdays", "dayShowCompleted", "inboxShowCompleted", "dayShowRecurring", "inboxShowRecurring", "autoPostpone", "completedBottom", "tabEntry", "sound", "miniPending", "edgeHide", "onboarding", "animation", "notificationPrompted", "showTags", "calendarShowChildren":
 			if v != "true" && v != "false" {
 				return fail("VALIDATION_ERROR", "开关值无效")
 			}

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { outline, asMarkdown, type OutlineLine } from "../composables/outline";
+import OutlineEditor from "./OutlineEditor.vue";
 import CustomSelect from "./CustomSelect.vue";
 import { restoreDialogFocus } from "../composables/dialogFocus";
 import { computed, ref, onMounted } from "vue";
@@ -33,6 +35,21 @@ const props = defineProps<{
   from = ref(s.date),
   until = ref(s.date),
   copyStatus = ref("");
+const cleaning = ref(false),
+  lines = ref<OutlineLine[]>([]);
+function clean() {
+  if (cleaning.value) {
+    cleaning.value = false;
+    return;
+  }
+  lines.value = outline(content.value);
+  cleaning.value = true;
+}
+const source = computed(() =>
+  cleaning.value && format.value !== "json"
+    ? asMarkdown(lines.value)
+    : content.value,
+);
 const previewNodes = computed(() => {
   const tasks = preview.value?.tasks || [];
   const children = new Map<string, Task[]>();
@@ -91,9 +108,9 @@ async function getPreview() {
     api<Preview>(
       "PreviewImport",
       keepCompleted.value || format.value === "json"
-        ? content.value
-        : content.value.replace(/^(\s*(?:[-*]\s+)?)\[x\](?=\s)/gim, "$1[ ]"),
-      format.value,
+        ? source.value
+        : source.value.replace(/^(\s*(?:[-*]\s+)?)\[x\](?=\s)/gim, "$1[ ]"),
+      cleaning.value && format.value !== "json" ? "markdown" : format.value,
       s.view === "inbox" ? null : s.date,
       replace.value,
     ),
@@ -116,6 +133,7 @@ async function importFile() {
     api<{ content: string; format: string } | null>("PickImport"),
   );
   if (r) {
+    cleaning.value = false;
     content.value = r.content;
     format.value = r.format;
     preview.value = null;
@@ -123,7 +141,10 @@ async function importFile() {
 }
 async function clipboard() {
   const r = await s.run(() => api<string>("ClipboardRead"));
-  if (r !== undefined) content.value = r;
+  if (r !== undefined) {
+    cleaning.value = false;
+    content.value = r;
+  }
 }
 function submitShortcut(e: KeyboardEvent) {
   if (e.isComposing || s.saving) return;
@@ -218,7 +239,18 @@ async function copy() {
             <option value="json">完整 JSON</option>
           </CustomSelect>
         </div>
+        <div v-if="format !== 'json' && content.trim()" class="clean-list">
+          <button class="text-button" @click="clean">
+            {{ cleaning ? "返回原文" : "整理清单" }}</button
+          ><span v-if="!cleaning">去序号、调层级或跳过部分任务</span>
+        </div>
+        <OutlineEditor
+          v-if="cleaning && format !== 'json'"
+          v-model="lines"
+          :max-depth="4"
+        />
         <textarea
+          v-else
           v-model="content"
           class="import-content"
           placeholder="每行一件待办事项。&#10;Markdown 用每级 2 个空格缩进子任务。"
@@ -226,7 +258,7 @@ async function copy() {
           ><input
             v-model="replace"
             type="checkbox"
-          />整体替换现有数据（导入前自动保护备份）</label
+          />替换任务等数据（先自动备份，保留笔记）</label
         >
         <label v-if="format !== 'json'" class="check-label"
           ><input
@@ -254,7 +286,7 @@ async function copy() {
             >
             <p v-if="mode === 'batch'">
               本次将{{ batchVerb }}这些任务及其全部后代。{{
-                action === "delete" ? "删除后无法逐条撤销。" : ""
+                action === "delete" ? "可在最近删除中恢复。" : ""
               }}
             </p>
             <p v-else>请核对内容和影响范围后再确认。</p>
@@ -277,7 +309,7 @@ async function copy() {
           </div>
         </div>
         <p v-if="preview.replacing" class="inline-error">
-          确认后替换当前数据。恢复需要使用完整备份。
+          会替换任务、附件、倒计时及专注记录，清空任务回收站。保留笔记。要完整恢复，请使用数据库备份。
         </p></template
       >
       <template v-if="mode === 'export'"
@@ -342,7 +374,7 @@ async function copy() {
         v-else
         class="button primary"
         :class="{ destructive: action === 'delete' }"
-        :disabled="s.saving || (!preview && !content.trim())"
+        :disabled="s.saving || (!preview && !source.trim())"
         @click="preview ? commit() : getPreview()"
       >
         {{ preview ? confirmLabel : "预览导入" }}<ArrowRight :size="14" />
@@ -350,3 +382,19 @@ async function copy() {
     </footer>
   </section>
 </template>
+
+<style scoped>
+.clean-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 11px;
+  margin: 8px 0;
+}
+.import-tree > div {
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+</style>

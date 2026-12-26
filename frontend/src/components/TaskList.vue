@@ -14,7 +14,6 @@ const props = defineProps<{
   keyword?: string;
   matches?: Set<string>;
   date: string | null;
-  editing?: string;
   batch?: boolean;
 }>();
 const emit = defineEmits<{
@@ -104,7 +103,17 @@ onUnmounted(() => {
       @leave-cancelled="cancelMotion"
       move-class="task-move"
     >
-      <div v-for="t in roots" :key="t.id" class="root-entry">
+      <div v-for="(t, i) in roots" :key="t.id" class="root-entry">
+        <h4
+          class="origin-group"
+          v-if="
+            s.view === 'day' &&
+            s.sortMode === 'origin' &&
+            (!i || s.origin(t) !== s.origin(roots[i - 1]))
+          "
+        >
+          {{ ["逾期结转", "跨日持续", "当日新增"][s.origin(t)] }}
+        </h4>
         <div class="selectable-root">
           <TaskTree
             :root="t"
@@ -112,7 +121,6 @@ onUnmounted(() => {
             :matches="matches"
             :batch="batch"
             :peers="roots"
-            :editing="editing"
             @edit="emit('edit', $event)"
             @drag="emit('drag', $event)"
             @drop="(t, e, mode, id) => emit('drop', t, e, mode, id)"
@@ -140,6 +148,13 @@ onUnmounted(() => {
       v-else
       class="add-task-button"
       aria-label="新增待办"
+      :aria-keyshortcuts="
+        s.key !== 'main'
+          ? undefined
+          : s.boot?.capabilities.platform === 'darwin'
+            ? 'Meta+N'
+            : 'Control+N'
+      "
       title="新增待办"
       @mousedown.prevent
       @click="start"

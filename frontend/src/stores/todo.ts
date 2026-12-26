@@ -1,4 +1,6 @@
+import { siblingPreview } from "../composables/siblingMove";
 import { type TaskProjection } from "../composables/taskDrag";
+import type { CaptureSave } from "../composables/capture";
 import { defineStore } from "pinia";
 import { ref, computed, watch, onScopeDispose, nextTick } from "vue";
 import { api, listen, confirmAction } from "../api";
@@ -110,6 +112,7 @@ export const useTodo = defineStore("todo", () => {
   );
   async function setTagFilters(ids: string[]) {
     selected.value = [];
+    excludeTags.value = excludeTags.value.filter((id) => !ids.includes(id));
     filterTags.value = ids;
     tagFilterSaving++;
     try {
@@ -118,7 +121,21 @@ export const useTodo = defineStore("todo", () => {
       tagFilterSaving--;
     }
   }
+  const searchText = ref(""),
+    tagMode = ref("any"),
+    excludeTags = ref<string[]>([]),
+    scheduleFilter = ref(""),
+    waitingFilter = ref(""),
+    showAll = ref(false);
+  watch(view, () => {
+    scheduleFilter.value = "";
+    showAll.value = false;
+    tagMode.value = "any";
+    excludeTags.value = [];
+    waitingFilter.value = "";
+  });
   const hideCompleted = computed(() => {
+    if (showAll.value) return false;
     if (view.value === "month")
       return boot.value?.settings.calendarShowCompleted !== "true";
     return (
@@ -137,8 +154,40 @@ export const useTodo = defineStore("todo", () => {
     view: view.value === "inbox" ? "all" : view.value,
     date: date.value,
     end: view.value === "month" ? end.value : date.value,
-    limit: limit.value,
+    limit: view.value === "month" ? 10000 : limit.value,
+    filter:
+      view.value === "month" || view.value === "pending"
+        ? undefined
+        : {
+            text: showAll.value ? "" : searchText.value,
+            tags: showAll.value ? [] : filterTags.value,
+            mode: showAll.value ? "any" : tagMode.value,
+            exclude: showAll.value ? [] : excludeTags.value,
+            hideCompleted: hideCompleted.value,
+            schedule: showAll.value ? "" : scheduleFilter.value,
+            waiting: showAll.value
+              ? ""
+              : waitingFilter.value || (view.value === "day" ? "active" : ""),
+          },
   }));
+  function origin(t: Task) {
+    if (!t.date) return 2;
+    if (
+      (t.plannedEnd && dayString(new Date(t.plannedEnd)) < t.date) ||
+      (t.originalDate && t.originalDate < t.date && !t.seriesId)
+    )
+      return 0;
+    return t.startAt && dayString(new Date(t.startAt)) < t.date ? 1 : 2;
+  }
+  const trees = computed(() => {
+    const grouped = new Map<string, Task[]>();
+    for (const task of snapshot.value.tasks) {
+      let branch = grouped.get(task.rootId);
+      if (!branch) grouped.set(task.rootId, (branch = []));
+      branch.push(task);
+    }
+    return grouped;
+  });
   const roots = computed(() => {
     let list = snapshot.value.tasks.filter(
       (t) => !t.parentId && t.status !== "skipped",
@@ -147,6 +196,16 @@ export const useTodo = defineStore("todo", () => {
       list = list.filter((t) => t.status !== "completed");
 
     return list.sort((a, b) => {
+      if (
+        view.value === "day" &&
+        sortMode.value === "origin" &&
+        origin(a) !== origin(b)
+      )
+        return origin(a) - origin(b);
+      const ranks = snapshot.value.ranks;
+      if (ranks && ranks[a.id] !== ranks[b.id])
+        return (ranks[b.id] || 0) - (ranks[a.id] || 0);
+
       if (view.value === "pending" && a.date !== b.date)
         return a.date === null
           ? 1
@@ -181,6 +240,7 @@ export const useTodo = defineStore("todo", () => {
   let request = 0,
     refreshTimer: ReturnType<typeof setTimeout> | undefined;
   async function load() {
+    clearTimeout(filterTimer);
     if (boot.value?.startupError) {
       loading.value = false;
       return;
@@ -189,7 +249,40 @@ export const useTodo = defineStore("todo", () => {
     try {
       const result = await api<Snapshot>("Query", query.value);
       if (current === request) {
+        const focused =
+          globalThis.document?.activeElement?.closest<HTMLElement>(
+            "[data-node]",
+          );
+        const allRows = focused
+          ? Array.from(document.querySelectorAll<HTMLElement>("[data-node]"))
+          : [];
+        const position = focused ? allRows.indexOf(focused) : -1;
         snapshot.value = result;
+        if (
+          focused &&
+          position >= 0 &&
+          !result.tasks.some((t) => t.id === focused.dataset.node)
+        ) {
+          void nextTick(() => {
+            if (
+              document.activeElement !== document.body &&
+              document.activeElement !== focused &&
+              !focused.contains(document.activeElement)
+            )
+              return;
+            const available = Array.from(
+              document.querySelectorAll<HTMLElement>("[data-node]"),
+            ).filter(
+              (n) =>
+                !n.closest("[inert]") &&
+                result.tasks.some((t) => t.id === n.dataset.node),
+            );
+            (
+              available[Math.min(available.length - 1, position)] ||
+              document.querySelector<HTMLElement>('[aria-label="新增待办"]')
+            )?.focus({ preventScroll: true });
+          });
+        }
         const ids = new Set(result.tasks.map((t) => t.id));
         selected.value = selected.value.filter((id) => ids.has(id));
       }
@@ -199,6 +292,17 @@ export const useTodo = defineStore("todo", () => {
       if (current === request) loading.value = false;
     }
   }
+  let filterTimer: ReturnType<typeof setTimeout>;
+  watch(
+    () => JSON.stringify(query.value.filter),
+    (_value, previous) => {
+      if (!boot.value || view.value === "month") return;
+      clearTimeout(filterTimer);
+      limit.value = 500;
+      selected.value = [];
+      filterTimer = setTimeout(() => void load(), searchText.value ? 100 : 0);
+    },
+  );
   let timezoneSync = false,
     lastInstallWarning = "";
   async function metadata() {
@@ -288,6 +392,7 @@ export const useTodo = defineStore("todo", () => {
     parent?: Task,
     plannedDate?: string | null,
     afterId?: string,
+    capture?: CaptureSave,
   ) {
     const root = parent ? taskMap.value.get(parent.rootId) : undefined;
     return run(() =>
@@ -305,7 +410,20 @@ export const useTodo = defineStore("todo", () => {
                 : date.value,
         color: "none",
         postpone: "inherit",
-        description: "",
+        unscheduled: !parent && plannedDate === null,
+        description: parent ? "" : capture?.description || "",
+        captureTags: capture?.tags,
+        details:
+          capture?.sourceUrl || (parent && capture?.description)
+            ? {
+                sourceUrl: capture?.sourceUrl || "",
+                description: capture?.description || "",
+              }
+            : undefined,
+        alarm:
+          !parent && capture?.fireAt
+            ? { kind: "once", fireAt: capture.fireAt }
+            : undefined,
         parentId: parent?.id || null,
         rootId: parent?.rootId || "",
         expectedVersion: root?.version || "",
@@ -327,6 +445,28 @@ export const useTodo = defineStore("todo", () => {
     const source = taskMap.value.get(id);
     if (!source || source.status !== "pending") return;
     const parentId = projection.parentId;
+    if (projection.siblings && parentId) {
+      const ids = projection.siblings;
+      if (!ids.includes(id) || ids.some((key) => !selected.value.includes(key)))
+        return;
+      const preview = siblingPreview(ids, parentId, taskMap.value);
+      if (!preview.message) return inform(preview.error || "请检查任务层级");
+      const revision = snapshot.value.revision;
+      if (!(await confirmAction(preview.message))) return;
+      const moved = await run(async () => {
+        await api("MoveSiblings", ids, parentId, "", revision);
+        return true;
+      });
+      if (moved) {
+        selected.value = [];
+        await nextTick();
+        document.dispatchEvent(
+          new CustomEvent("todo:reveal-task", { detail: parentId }),
+        );
+        inform("已移动 " + ids.length + " 项");
+      }
+      return moved;
+    }
     const allPeers = snapshot.value.tasks
       .filter((t) =>
         parentId
@@ -434,8 +574,16 @@ export const useTodo = defineStore("todo", () => {
   const subscriptions: (() => void)[] = [];
   onScopeDispose(() => {
     clearTimeout(refreshTimer);
+    clearTimeout(filterTimer);
     subscriptions.forEach((stop) => stop());
   });
+  async function refreshExpansion() {
+    const queue = expansionQueue;
+    await queue;
+    if (boot.value?.startupError) return;
+    const states = await api<Record<string, boolean>>("TaskExpansion");
+    if (queue === expansionQueue) expansion.value = states;
+  }
   async function init() {
     try {
       await metadata();
@@ -446,16 +594,17 @@ export const useTodo = defineStore("todo", () => {
       subscriptions.push(
         await listen("todo:changed", () => {
           clearTimeout(refreshTimer);
-          refreshTimer = setTimeout(() => {
-            void load();
-            const queue = expansionQueue;
-            void queue
-              .then(() => api<Record<string, boolean>>("TaskExpansion"))
-              .then((states) => {
-                if (queue === expansionQueue) expansion.value = states;
-              })
-              .catch((e) => (error.value = message(e)));
-            void metadata().catch((e) => (error.value = message(e)));
+          refreshTimer = setTimeout(async () => {
+            try {
+              if (
+                document.hidden ||
+                !(await api<boolean>("WindowVisible", key))
+              )
+                return;
+              await Promise.all([load(), refreshExpansion(), metadata()]);
+            } catch (e) {
+              error.value = message(e);
+            }
           }, 100);
         }),
       );
@@ -471,6 +620,12 @@ export const useTodo = defineStore("todo", () => {
     }
   }
   return {
+    searchText,
+    tagMode,
+    excludeTags,
+    scheduleFilter,
+    waitingFilter,
+    showAll,
     tags,
     filterTags,
     setTagFilters,
@@ -504,10 +659,14 @@ export const useTodo = defineStore("todo", () => {
     resetExpansion,
     dropProjected,
     query,
+    trees,
+    origin,
+    taskDepth,
     roots,
     taskMap,
     load,
     metadata,
+    refreshExpansion,
     run,
     inform,
     command,

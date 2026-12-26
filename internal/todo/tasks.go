@@ -179,6 +179,9 @@ func markException(m map[string]Task, rootID string) {
 	}
 }
 func (e *Engine) Create(c Command) ([]Task, error) {
+	if c.Unscheduled && (c.Date != nil || c.Span != nil || c.RemindAt != nil || c.Alarm != nil || c.RepeatRule != nil || c.ParentID != nil) {
+		return nil, fail("VALIDATION_ERROR", "待整理任务不能同时指定排期或提醒")
+	}
 	if c.ParentID == nil {
 		c.RootID = commandNodeID(c)
 		c.ID = c.RootID
@@ -194,7 +197,7 @@ func (e *Engine) Create(c Command) ([]Task, error) {
 			if color == "" {
 				color = "none"
 			}
-			t := Task{ID: c.ID, RootID: c.ID, Title: strings.TrimSpace(c.Title), Description: ptr(c.Description), Date: c.Date, Status: "pending", Color: ptr(color), Postpone: ptr(p), Order: int(now), RemindAt: c.RemindAt, ReminderTime: c.ReminderTime}
+			t := Task{ID: c.ID, RootID: c.ID, TagIDs: c.TagIDs, Title: strings.TrimSpace(c.Title), Description: ptr(c.Description), Date: c.Date, Status: "pending", Color: ptr(color), Postpone: ptr(p), Order: int(now), RemindAt: c.RemindAt, ReminderTime: c.ReminderTime}
 			if err := validateRoot(&t, e.localNow()); err != nil {
 				return err
 			}
@@ -330,6 +333,9 @@ func (e *Engine) Update(c Command) ([]Task, error) {
 			}
 		}
 		m[t.ID] = t
+		if len(c.Lines) > 0 {
+			return e.addLines(m, c, now)
+		}
 		markException(m, c.RootID)
 		return nil
 	})
@@ -482,6 +488,9 @@ func (e *Engine) ReorderRoots(ids []string, revision string) error {
 	if err = e.materializeTx(tx, ids...); err != nil {
 		return err
 	}
+	if err = recordChangeTx(tx, "排序", ids, nil, e.now().UnixMilli()); err != nil {
+		return err
+	}
 	seen := make(map[string]bool, len(ids))
 	for i, id := range ids {
 		if seen[id] {
@@ -594,5 +603,12 @@ func (e *Engine) ReadTree(rootID string) ([]Task, error) {
 	if !ok || root.ParentID != nil || root.Status == "skipped" {
 		return nil, fail("NOT_FOUND", "根任务已经删除，请关闭面板并刷新列表")
 	}
-	return sortedTree(m), nil
+	out := sortedTree(m)
+	if err = e.attachReminders(tx, out); err != nil {
+		return nil, err
+	}
+	if err = attachDetails(tx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

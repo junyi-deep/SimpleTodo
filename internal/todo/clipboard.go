@@ -146,7 +146,7 @@ func (e *Engine) ToggleCountdown(id string, enabled bool) error {
 		if c.ID != id {
 			continue
 		}
-		if enabled && c.Frequency == "none" && c.Target <= e.now().UnixMilli() {
+		if enabled && (c.Archived || c.Frequency == "none" && c.ended(e.localNow())) {
 			return fail("VALIDATION_ERROR", "事项已到期，请编辑目标时间后再启用")
 		}
 		c.Enabled = enabled

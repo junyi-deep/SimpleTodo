@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from "vue";
+const emit = defineEmits<{ open: [] }>();
+const missing = ref({ tasks: 0, events: 0 });
 const props = defineProps<{ label: string }>();
 const viewport = ref<HTMLElement>(),
   content = ref<HTMLElement>(),
@@ -26,6 +28,21 @@ function measure() {
   height.value = viewport.value.clientHeight;
   total.value = viewport.value.scrollHeight;
   top.value = viewport.value.scrollTop;
+  let tasks = 0,
+    events = 0;
+  if (total.value > height.value + 1 && content.value) {
+    const box = viewport.value.getBoundingClientRect();
+    const nodes = content.value.querySelectorAll<HTMLElement>(".calendar-task");
+    for (const el of Array.from(nodes)) {
+      const item = el.getBoundingClientRect();
+      if (item.top >= box.top - 0.5 && item.bottom <= box.bottom + 0.5)
+        continue;
+      if (el.classList.contains("local-calendar-event")) events++;
+      else tasks++;
+    }
+  }
+  if (missing.value.tasks !== tasks || missing.value.events !== events)
+    missing.value = { tasks, events };
 }
 function scrollTo(value: number) {
   if (viewport.value) {
@@ -85,6 +102,23 @@ onUnmounted(() => {
 });
 </script>
 <template>
+  <button
+    v-if="missing.tasks || missing.events"
+    class="overflow-count"
+    :aria-label="
+      label +
+      ' 隐藏 ' +
+      missing.tasks +
+      ' 项任务、' +
+      missing.events +
+      ' 场会议，打开当天'
+    "
+    @pointerdown.stop
+    @click.stop="emit('open')"
+  >
+    <span v-if="missing.tasks">+{{ missing.tasks }}任务</span
+    ><span v-if="missing.events">+{{ missing.events }}会议</span>
+  </button>
   <div class="calendar-task-viewport" :class="{ 'has-overflow': maximum > 1 }">
     <div
       ref="viewport"
@@ -127,3 +161,31 @@ onUnmounted(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.overflow-count {
+  position: absolute;
+  top: 6px;
+  right: 7px;
+  z-index: 1;
+  max-width: calc(100% - 36px);
+  display: flex;
+  gap: 4px;
+  font-size: 10px;
+  line-height: 17px;
+  color: var(--calendar-blue);
+  font-variant-numeric: tabular-nums;
+  background: var(--surface);
+  padding: 0 3px;
+  border-radius: 4px;
+}
+.overflow-count:hover {
+  background: var(--secondary);
+}
+.overflow-count span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+</style>

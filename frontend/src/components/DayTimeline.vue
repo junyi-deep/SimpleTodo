@@ -4,6 +4,10 @@ import { ChevronLeft, ChevronRight } from "lucide-vue-next";
 import { runMotion, cancelMotion } from "../composables/motion";
 import { hasDirtyEditor } from "../composables/editorGuard";
 import { parseDay, shiftDay } from "../api/types";
+import { useTodo } from "../stores/todo";
+import { shiftVisible, week } from "../composables/calendar";
+const store = useTodo();
+const mode = computed(() => store.boot?.settings.weekMode);
 const props = defineProps<{ date: string; today?: string }>();
 const emit = defineEmits<{
   select: [string];
@@ -18,17 +22,21 @@ const track = ref<HTMLElement>(),
   offset = ref(0),
   dragging = ref(false),
   slotWidth = ref(0);
-const todayIndex = computed(() =>
-  props.today
-    ? Math.round(
-        (parseDay(props.today).getTime() - parseDay(days.value[0]!).getTime()) /
-          86400000,
-      )
-    : -1,
-);
 const days = computed(() => {
-  const n = anchor.value ?? (parseDay(props.date).getDay() + 6) % 7;
-  return Array.from({ length: 7 }, (_, i) => shiftDay(props.date, i - n));
+  const current = week(props.date, mode.value);
+  if (mode.value === "workweek" && !current.includes(props.date))
+    return week(props.date);
+  if (anchor.value === null) return current;
+  return current.map((_, i) =>
+    shiftVisible(props.date, i - anchor.value!, mode.value),
+  );
+});
+const todayIndex = computed(() =>
+  props.today ? days.value.indexOf(props.today) : -1,
+);
+watch(mode, () => {
+  anchor.value = null;
+  void position();
 });
 let previousX: number | undefined, resize: ResizeObserver;
 let gesture:
@@ -47,7 +55,7 @@ async function position() {
   await nextTick();
   const el = track.value?.querySelector<HTMLElement>(".selected");
   if (!el || !pill.value || !track.value) return;
-  slotWidth.value = track.value.clientWidth / 7;
+  slotWidth.value = track.value.clientWidth / days.value.length;
   const r = el.getBoundingClientRect(),
     host = track.value.getBoundingClientRect(),
     x = r.left - host.left;
@@ -76,7 +84,7 @@ function begin(event: PointerEvent, day: string, i: number) {
     id: event.pointerId,
     x: event.clientX,
     date: day,
-    width: track.value!.clientWidth / 7,
+    width: track.value!.clientWidth / days.value.length,
     target,
     moved: false,
     last: day,
@@ -91,7 +99,7 @@ function move(event: PointerEvent) {
   dragging.value = true;
   event.preventDefault();
   const steps = Math.round(dx / gesture.width);
-  const candidate = shiftDay(gesture.date, -steps);
+  const candidate = shiftVisible(gesture.date, -steps, mode.value);
   if (candidate < "2000-01-01" || candidate > "2100-12-31") {
     offset.value = 0;
     return;
@@ -143,7 +151,9 @@ function select(day: string) {
 }
 function step(n: number) {
   anchor.value = null;
-  emit("step", n);
+  if (mode.value === "workweek")
+    emit("select", shiftVisible(props.date, n, mode.value));
+  else emit("step", n);
 }
 watch(() => props.date, position);
 onMounted(() => {
@@ -165,10 +175,14 @@ onUnmounted(() => {
     <button class="icon-button" aria-label="前一天" @click="step(-1)">
       <ChevronLeft :size="14" />
     </button>
-    <div ref="track" class="timeline-days">
+    <div
+      ref="track"
+      class="timeline-days"
+      :style="{ gridTemplateColumns: `repeat(${days.length},minmax(0,1fr))` }"
+    >
       <span ref="pill" class="timeline-pill" aria-hidden="true" />
       <span
-        v-if="today"
+        v-if="today && todayIndex >= 0"
         ref="todayOutline"
         class="timeline-today-outline"
         aria-hidden="true"
@@ -214,6 +228,9 @@ onUnmounted(() => {
     </button>
     <button
       class="text-button"
+      :aria-keyshortcuts="
+        store.boot?.capabilities.platform === 'darwin' ? 'Meta+T' : 'Control+T'
+      "
       @click="
         anchor = null;
         emit('today');

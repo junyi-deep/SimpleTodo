@@ -26,6 +26,10 @@ func (e *Engine) exportLocked() (Transfer, error) {
 	if err != nil {
 		return d, err
 	}
+	d.ReminderRules, err = reminderRules(e.db, d.Tasks)
+	if err != nil {
+		return d, err
+	}
 	d.Rules, err = allRules(e.db)
 	if err != nil {
 		return d, err
@@ -81,21 +85,21 @@ func (e *Engine) exportLocked() (Transfer, error) {
 		return d, er
 	}
 	d.Settings, err = e.settingsLocked()
-	for _, key := range []string{"shortcutMain", "shortcutMini", "shortcutQuick"} {
+	for _, key := range []string{"shortcutMain", "shortcutMini", "shortcutQuick", "shortcutSelection"} {
 		delete(d.Settings, key)
 	}
 	if err != nil {
 		return d, err
 	}
-	rows, err = e.db.Query("SELECT id,task_id,task_title_snapshot,duration_seconds,remaining_seconds,deadline_at,state,started_at,finished_at FROM focus_sessions")
+	rows, err = e.db.Query("SELECT " + focusColumns + " FROM focus_sessions")
 	if err != nil {
 		return d, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var f Focus
-		if err = rows.Scan(&f.ID, &f.TaskID, &f.Title, &f.Duration, &f.Remaining, &f.Deadline, &f.State, &f.StartedAt, &f.FinishedAt); err != nil {
-			return d, err
+		f, scanErr := scanFocus(rows)
+		if scanErr != nil {
+			return d, scanErr
 		}
 		d.Focus = append(d.Focus, f)
 	}
@@ -121,6 +125,9 @@ func (e *Engine) Export(format string, q Query, includeInbox bool, ids []string)
 
 	e.mu.Lock()
 	d, err := e.exportLocked()
+	if err == nil && format == "json" {
+		err = e.exportDetails(&d)
+	}
 	if err == nil && e.periodModel && format != "json" && (q.View == "day" || q.View == "month") {
 		last := q.End
 		if last == "" {
@@ -140,6 +147,9 @@ func (e *Engine) Export(format string, q Query, includeInbox bool, ids []string)
 	}
 	if format == "json" {
 		b, er := json.MarshalIndent(d, "", "  ")
+		if len(b) > exchangeLimit {
+			return "", exchangeTooLarge()
+		}
 		return string(b), er
 	}
 	roots := []Task{}
@@ -429,10 +439,13 @@ func validateTransfer(d *Transfer) error {
 			return fail("VALIDATION_ERROR", "任务引用不存在的规则")
 		}
 	}
+	if err := d.validateDetails(); err != nil {
+		return err
+	}
 	return validateExchange(*d)
 }
 func (e *Engine) PreviewImport(content, format string, date *string, replace bool) (Preview, error) {
-	if len(content) > 20*1024*1024 {
+	if len(content) > exchangeLimit {
 		return Preview{}, fail("VALIDATION_ERROR", "文件最多 20 MiB")
 	}
 	if !contains([]string{"json", "markdown", "text"}, format) {
@@ -472,6 +485,9 @@ func (e *Engine) PreviewImport(content, format string, date *string, replace boo
 			}
 		}
 		warnings = append(warnings, "完成状态将根据叶节点向上汇总")
+	}
+	if replace && d.Tags != nil {
+		warnings = append(warnings, "本地笔记、预设和已存筛选继续使用原标签。同名标签沿用本地颜色。")
 	}
 	if !replace {
 		warnings = append(warnings, "将创建新副本；提醒关闭，活动专注转为停止记录")
@@ -583,6 +599,7 @@ func remapTransfer(d Transfer, now int64) Transfer {
 		d.Series[i] = item
 	}
 	d.Jobs = nil
+	d.ReminderRules = nil
 	for i, r := range d.Rules {
 		r.ID = rules[r.ID]
 		r.SeriesID = series[r.SeriesID]
@@ -607,6 +624,13 @@ func remapTransfer(d Transfer, now int64) Transfer {
 			r.Template[j] = t
 		}
 		d.Rules[i] = r
+	}
+	if d.Details != nil {
+		details := map[string]PortableDetails{}
+		for key, item := range d.Details {
+			details[keys[key]] = item
+		}
+		d.Details = details
 	}
 	for i, c := range d.Countdowns {
 		c.ID = ID()
@@ -659,54 +683,17 @@ func (e *Engine) CommitImport(token string) error {
 	}
 	defer tx.Rollback()
 	if p.Replace {
-		for _, table := range []string{"notification_jobs", "focus_sessions", "task_logical_expansion", "tasks", "repeat_rules", "repeat_series", "countdowns"} {
+		for _, table := range []string{"command_receipts", "task_changes", "task_details", "task_day_priorities", "task_plan_history", "calendar_blocks", "calendar_milestones", "calendar_links", "notification_jobs", "reminder_rules", "focus_sessions", "task_logical_expansion", "tasks", "repeat_rules", "repeat_series", "countdowns"} {
 			if _, err = tx.Exec("DELETE FROM " + table); err != nil {
 				return err
 			}
 		}
 	}
-	// Portable task JSON carries tag names/order, not only machine-local IDs.
-	tagMap := map[string]string{}
-	byName := map[string]string{}
-	knownID := map[string]bool{}
-	nextOrder := 0
-	if p.Replace && d.Tags != nil {
-		if _, err = tx.Exec("DELETE FROM tags"); err != nil {
-			return err
-		}
-	}
-	tr, er := tx.Query("SELECT id,name,sort_order FROM tags")
-	if er != nil {
-		return er
-	}
-	for tr.Next() {
-		var id, name string
-		var order int
-		if er = tr.Scan(&id, &name, &order); er != nil {
-			tr.Close()
-			return er
-		}
-		byName[name] = id
-		knownID[id] = true
-		nextOrder = max(nextOrder, order+1)
-	}
-	tr.Close()
-	for _, tag := range d.Tags {
-		if id := byName[tag.Name]; id != "" {
-			tagMap[tag.ID] = id
-			continue
-		}
-		id := tag.ID
-		if knownID[id] || id == "" {
-			id = ID()
-		}
-		if _, err = tx.Exec("INSERT INTO tags(id,name,sort_order,color) VALUES(?,?,?,?)", id, tag.Name, nextOrder, tagColor(tag.Color)); err != nil {
-			return fail("VALIDATION_ERROR", "导入的标签名称或标识无效")
-		}
-		nextOrder++
-		tagMap[tag.ID] = id
-		byName[tag.Name] = id
-		knownID[id] = true
+	// Notes, drafts, and saved views belong to this installation. Resolve
+	// portable tag IDs against those references without cascading deletions.
+	tagMap, err := importTags(tx, d, p.Replace)
+	if err != nil {
+		return err
 	}
 	remapTags := func(ids []string) []string {
 		out := []string{}
@@ -754,10 +741,20 @@ func (e *Engine) CommitImport(token string) error {
 			return err
 		}
 	}
+	for logical, r := range d.ReminderRules {
+		if _, err = tx.Exec("INSERT INTO reminder_rules(logical_id,task_id,kind,fire_at,offset_minutes,allow_quiet,generation,clock) VALUES(?,?,?,?,?,?,?,?)", logical, r.TaskID, r.Kind, r.FireAt, r.Minutes, r.AllowQuiet, r.Generation, r.Clock); err != nil {
+			return err
+		}
+	}
 	for _, t := range d.Tasks {
 		if err = putTask(tx, t); err != nil {
 			return err
 		}
+	}
+	if err = d.importDetails(tx, e.now().UnixMilli()); err != nil {
+		return err
+	}
+	for _, t := range d.Tasks {
 		if t.ParentID == nil && len(d.Jobs) == 0 {
 			if err = syncReminder(tx, t, e.now().UnixMilli()); err != nil {
 				return err
@@ -771,7 +768,11 @@ func (e *Engine) CommitImport(token string) error {
 		}
 	}
 	for _, f := range d.Focus {
-		if _, err = tx.Exec("INSERT INTO focus_sessions VALUES(?,?,?,?,?,?,?,?,?)", f.ID, f.TaskID, f.Title, f.Duration, f.Remaining, f.Deadline, f.State, f.StartedAt, f.FinishedAt); err != nil {
+		if f.State == "completed" && f.NetSeconds == 0 && !f.Adjusted {
+			f.NetSeconds = f.Duration
+			f.Remaining = 0
+		}
+		if err = insertFocus(tx, f); err != nil {
 			return err
 		}
 	}
@@ -970,7 +971,7 @@ func checkBackup(path string) error {
 		return fail("IO_ERROR", "备份完整性校验失败")
 	}
 	var version int
-	if err = db.QueryRow("SELECT max(version) FROM schema_migrations").Scan(&version); err != nil || version < 1 || version > 5 {
+	if err = db.QueryRow("SELECT max(version) FROM schema_migrations").Scan(&version); err != nil || version < 1 || version > schemaVersion {
 		return fail("SCHEMA_ERROR", "不支持的备份版本")
 	}
 	rows, err := db.Query("PRAGMA foreign_key_check")

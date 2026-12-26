@@ -40,9 +40,19 @@ try {
   $subset=$items.Restrict($filter)
   foreach($ev in $subset){
    if($events.Count -ge 10000){throw 'TOO_MANY_EVENTS'}
-   if($ev.Class -ne 26){continue}
+   if($ev.Class -ne 26 -or $ev.MeetingStatus -in 5,7){continue}
+   $zone=''; $originA=''; $originB=''; $day=''; $dayUntil=''
+   try{
+    $zone=$ev.StartTimeZone.ID
+    $z=[TimeZoneInfo]::FindSystemTimeZoneById($zone)
+    $originA=[TimeZoneInfo]::ConvertTimeFromUtc($ev.StartUTC,$z).ToString('yyyy-MM-dd HH:mm')
+    $originB=[TimeZoneInfo]::ConvertTimeFromUtc($ev.EndUTC,$z).ToString('yyyy-MM-dd HH:mm')
+   }catch{}
+   if($ev.AllDayEvent){$day=$ev.Start.ToString('yyyy-MM-dd'); $dayUntil=$ev.End.ToString('yyyy-MM-dd')}
+   $stable=$ev.EntryID
+   if($ev.IsRecurring){$stable+=':'+$ev.Start.ToString('yyyy-MM-dd')}
    $begin=([DateTimeOffset]$ev.Start).ToUnixTimeMilliseconds();$finish=([DateTimeOffset]$ev.End).ToUnixTimeMilliseconds()
-   $events+=@{id=($id+':'+$ev.EntryID+':'+$begin);calendarId=$id;title=[string]$ev.Subject;location=[string]$ev.Location;start=$begin;end=$finish;allDay=[bool]$ev.AllDayEvent}
+   $events+=@{id=($id+':'+$ev.EntryID+':'+$begin);calendarId=$id;title=[string]$ev.Subject;location=[string]$ev.Location;start=$begin;end=$finish;allDay=[bool]$ev.AllDayEvent;stableId=$stable;free=($ev.BusyStatus -eq 0);zone=$zone;originStart=$originA;originEnd=$originB;day=$day;until=$dayUntil}
   }
  }
  @{calendars=@($calendars);events=@($events)}|ConvertTo-Json -Depth 5 -Compress

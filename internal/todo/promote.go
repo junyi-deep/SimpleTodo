@@ -76,6 +76,9 @@ func (e *Engine) Promote(c Command, revision string) ([]Task, error) {
 			t.Date = root.Date
 			t.Color = ptr("none")
 			t.Description = ptr("")
+			if err = tx.QueryRow("SELECT coalesce((SELECT description FROM task_details WHERE logical_id=?),'')", t.LogicalID).Scan(t.Description); err != nil {
+				return nil, err
+			}
 			t.Postpone = root.Postpone
 			t.SeriesID = nil
 			t.RuleID = nil
@@ -89,6 +92,9 @@ func (e *Engine) Promote(c Command, revision string) ([]Task, error) {
 		promoted[id] = t
 	}
 	now := e.now().UnixMilli()
+	if err = recordChangeTx(tx, "提升层级", []string{c.RootID}, nil, now); err != nil {
+		return nil, err
+	}
 	e.aggregate(tree, now)
 	e.aggregate(promoted, now)
 	if _, err = e.reconcileCompletionTx(tx, previous, tree, c.RootID); err != nil {
@@ -168,7 +174,7 @@ func (e *Engine) Promote(c Command, revision string) ([]Task, error) {
 			d := time.UnixMilli(*live.EndAt).In(e.location()).Format("2006-01-02")
 			until = &d
 		}
-		if live.Status == "pending" && (until == nil || *until >= val(live.Date)) {
+		if live.Date != nil && live.Status == "pending" && (until == nil || *until >= val(live.Date)) {
 			if err = e.repeatTx(tx, RepeatRequest{Command: Command{ID: node.ID, RootID: node.ID}, Rule: Rule{Frequency: "daily", Interval: 1, Until: until}}, promoted); err != nil {
 				return nil, err
 			}

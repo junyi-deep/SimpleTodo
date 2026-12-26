@@ -39,3 +39,14 @@ it("切换为跟随父任务时忽略之前无效的独立日期", () => {
   editor.start.value = localMinute(plannedEnd + 60000);
   expect(editor.valid.value).toBe(false);
 });
+
+it("跨窗口合并时以最新计划为基准，保留自己原来的起止时间也会提交", async () => {
+  const { ref } = await import("vue");
+  const base = ref(task);
+  const editor = useTaskTime(base);
+  base.value = { ...task, plannedEnd: plannedEnd + 86400000 };
+  expect(editor.spanChanged.value).toBe(true);
+  editor.end.value = localMinute(base.value.plannedEnd!);
+  expect(editor.spanChanged.value).toBe(false);
+  expect(editor.span.value.end).toBe(base.value.plannedEnd);
+});

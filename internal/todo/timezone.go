@@ -57,6 +57,11 @@ func (e *Engine) SetTimezone(name string) (int, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
+	// Resolve all wall-clock jobs against the new zone within the same
+	// transaction. Absolute and relative jobs keep their original instant.
+	if _, err = tx.Exec("INSERT INTO app_meta(key,value) VALUES('timezone',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", name); err != nil {
+		return 0, err
+	}
 	rows, err := tx.Query("SELECT "+columns+" FROM tasks WHERE parent_id IS NULL AND series_id IS NOT NULL AND status='pending' AND remind_at>?", e.now().UnixMilli())
 	if err != nil {
 		return 0, err
@@ -91,8 +96,18 @@ func (e *Engine) SetTimezone(name string) (int, error) {
 		}
 		changed++
 	}
-	if _, err = tx.Exec("INSERT INTO app_meta(key,value) VALUES('timezone',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", name); err != nil {
+	rows, err = tx.Query("SELECT " + columns + " FROM tasks WHERE parent_id IS NULL AND id IN (SELECT t.root_id FROM tasks t JOIN reminder_rules a ON a.logical_id=t.logical_id WHERE t.parent_id IS NOT NULL AND t.status='pending' AND a.kind='daily')")
+	if err != nil {
 		return 0, err
+	}
+	roots, err := readTasks(rows)
+	if err != nil {
+		return 0, err
+	}
+	for _, r := range roots {
+		if err = syncReminder(tx, r, e.now().UnixMilli()); err != nil {
+			return 0, err
+		}
 	}
 	if err = revisionTx(tx); err != nil {
 		return 0, err

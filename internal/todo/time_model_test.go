@@ -2,6 +2,7 @@ package todo
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -229,9 +230,26 @@ func TestUpgradeV4RetainsOriginalPlanAndRebuildsOnlyDefaults(t *testing.T) {
 	if _, err = tx.Exec("INSERT INTO task_expansion VALUES(?,1)", r.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = tx.Exec(`DROP TABLE task_logical_expansion;DROP INDEX idx_tasks_logical;DROP INDEX idx_tasks_series_day;
- ALTER TABLE tasks DROP COLUMN logical_id;ALTER TABLE tasks DROP COLUMN planned_end;ALTER TABLE tasks DROP COLUMN extended_until;ALTER TABLE tasks DROP COLUMN follow_parent;DELETE FROM schema_migrations WHERE version=5`); err != nil {
+	// Rebuild just the legacy tables in a fresh database. Later migrations can
+	// add indexes/triggers on the v5 columns, so dropping them in place is unsafe.
+	dir := t.TempDir()
+	if _, err = tx.Exec("ATTACH DATABASE ? AS legacy", filepath.Join(dir, "simpletodo.db")); err != nil {
 		t.Fatal(err)
+	}
+	for _, name := range []string{"001_init.sql", "002_interaction_calendar.sql", "003_workspace.sql", "004_tag_colors.sql"} {
+		data, er := migrations.ReadFile("migrations/" + name)
+		if er != nil {
+			t.Fatal(er)
+		}
+		sql := strings.NewReplacer("CREATE TABLE ", "CREATE TABLE legacy.", "CREATE INDEX ", "CREATE INDEX legacy.", "CREATE UNIQUE INDEX ", "CREATE UNIQUE INDEX legacy.", "INSERT INTO ", "INSERT INTO legacy.", "ALTER TABLE ", "ALTER TABLE legacy.", "UPDATE ", "UPDATE legacy.").Replace(string(data))
+		if _, err = tx.Exec(sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, q := range []string{"INSERT INTO legacy.schema_migrations SELECT * FROM main.schema_migrations WHERE version<=4", "INSERT INTO legacy.repeat_series SELECT * FROM main.repeat_series", "INSERT INTO legacy.repeat_rules SELECT * FROM main.repeat_rules", "INSERT INTO legacy.tasks SELECT " + strings.Split(columns, ",logical_id")[0] + " FROM main.tasks", "INSERT INTO legacy.task_expansion SELECT * FROM main.task_expansion"} {
+		if _, err = tx.Exec(q); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
@@ -239,7 +257,7 @@ func TestUpgradeV4RetainsOriginalPlanAndRebuildsOnlyDefaults(t *testing.T) {
 	if err = e.Close(); err != nil {
 		t.Fatal(err)
 	}
-	upgraded, err := Open(e.Dir)
+	upgraded, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

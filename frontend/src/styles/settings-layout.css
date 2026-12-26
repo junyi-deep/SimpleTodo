@@ -1,0 +1,330 @@
+/* Preferences are a standalone window and can be resized without changing
+   the checklist. Keep the active tab legible at the minimum window width. */
+.compact-app .settings-dialog > .dialog-header {
+  min-height: 46px;
+  padding: 8px 15px;
+  gap: 12px;
+  font-size: 13px;
+  font-weight: 560;
+}
+.settings-dialog > .dialog-header > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.compact-app .settings-dialog .settings-layout > nav {
+  width: clamp(134px, 18vw, 174px);
+  padding: 12px 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--chrome);
+}
+.compact-app .settings-dialog .settings-layout > nav button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  margin-bottom: 3px;
+  color: var(--muted);
+  white-space: nowrap;
+  font-size: 12px;
+  border-radius: 7px;
+}
+.settings-dialog .settings-layout > nav button svg {
+  flex: none;
+  stroke-width: 1.75;
+}
+.compact-app .settings-dialog .settings-layout > nav button:hover {
+  color: var(--text);
+  background: var(--secondary);
+}
+.compact-app .settings-dialog .settings-layout > nav button.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 580;
+  box-shadow:
+    0 1px 3px rgb(0 0 0 / 5%),
+    inset 0 0 0 1px var(--border-subtle);
+}
+.compact-app .settings-dialog .settings-content {
+  --settings-gutter: clamp(16px, 3vw, 28px);
+  padding: 18px max(var(--settings-gutter), calc(50% - 420px)) 30px;
+  overscroll-behavior: contain;
+  font-size: 12px;
+  line-height: 1.55;
+  scroll-padding-block: 12px;
+}
+.compact-app .settings-dialog .settings-content :is(h2, h3) {
+  font-size: 16px;
+  font-weight: 590;
+  line-height: 1.4;
+  letter-spacing: -0.012em;
+  margin: 0 0 9px;
+  color: var(--text);
+}
+.compact-app .settings-dialog .settings-content h3 {
+  margin-top: 22px;
+  font-size: 13px;
+  letter-spacing: 0;
+}
+.settings-dialog .settings-content p {
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.settings-dialog .settings-content .setting-row {
+  gap: 12px;
+  padding: 9px 0;
+  min-height: 42px;
+  border-color: var(--border-subtle);
+}
+.settings-dialog .setting-row > span {
+  min-width: 0;
+  font-weight: 480;
+}
+.settings-dialog .setting-row > span > small {
+  color: var(--muted);
+  font-weight: 400;
+  line-height: 1.55;
+  margin-top: 2px;
+}
+.settings-dialog .setting-row > .custom-select {
+  flex: none;
+  width: min(40%, 140px);
+}
+.settings-dialog .setting-row .select-trigger {
+  width: 100%;
+  min-height: 30px;
+}
+.settings-dialog .settings-content .inline-actions,
+.settings-dialog .settings-content .window-options {
+  display: flex;
+  gap: 6px 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 9px 0;
+}
+.settings-dialog .settings-content .button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 5px 10px;
+  font-weight: 480;
+  line-height: 1.45;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.settings-dialog .settings-content .text-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.settings-dialog
+  .settings-content
+  :is(.small, .quiet-note, .section-description) {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.65;
+  margin: 6px 0;
+}
+.settings-dialog .settings-content .notification-check {
+  gap: 8px;
+  padding-top: 16px;
+  border: 0;
+}
+.settings-dialog .notification-check header strong {
+  font-size: 13px;
+  font-weight: 560;
+}
+.settings-dialog .settings-content .notification-check .check-label {
+  min-height: 25px;
+}
+.settings-dialog .notification-check .hours {
+  max-width: 340px;
+  margin-left: 20px;
+}
+.settings-dialog .settings-content > .field {
+  margin-block: 10px;
+}
+.settings-dialog .settings-content .field-grid {
+  gap: 12px;
+}
+.settings-dialog .settings-content .field {
+  min-width: 0;
+}
+.settings-dialog .field > :is(input, .custom-select) {
+  width: 100%;
+  min-width: 0;
+}
+.settings-dialog .field > input[type="range"] {
+  height: 30px;
+  padding: 0;
+}
+.settings-dialog .settings-content .window-options .text-button {
+  color: var(--muted);
+  min-height: 28px;
+}
+.settings-dialog .settings-content .window-options .text-button:hover {
+  color: var(--text);
+}
+.settings-dialog .settings-content .shortcut-list {
+  gap: 0;
+}
+.settings-dialog .shortcut-list article {
+  padding-block: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.settings-dialog .shortcut-list header {
+  font-weight: 500;
+}
+.settings-dialog .shortcut-list header small {
+  font-weight: 400;
+}
+.settings-dialog .shortcut-list article + p {
+  margin-top: 10px;
+}
+.settings-dialog .settings-content .key-help {
+  gap: 0 10px;
+  align-items: baseline;
+  font-size: 12px;
+  grid-template-columns: minmax(0, 4fr) minmax(0, 6fr);
+}
+.settings-dialog .key-help :is(dt, dd) {
+  padding-block: 6px;
+}
+.settings-dialog .key-help dd {
+  justify-self: end;
+  text-align: right;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.settings-dialog .settings-content .local-calendar-settings {
+  padding-bottom: 7px;
+  margin: 14px 0;
+}
+.settings-dialog .settings-content .local-calendar-settings h3 {
+  margin-top: 0;
+}
+.settings-dialog .local-calendar-settings summary {
+  font-size: 12px;
+  font-weight: 500;
+  padding-block: 9px;
+}
+.settings-dialog .local-calendar-settings details[open] {
+  padding-bottom: 10px;
+}
+.settings-dialog .settings-content .path-output {
+  padding: 7px 10px;
+  margin-top: 2px;
+  line-height: 1.6;
+  background: var(--inset);
+  font-variant-numeric: tabular-nums;
+}
+.settings-dialog .settings-content .backup-list {
+  margin-top: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.settings-dialog .backup-list > div {
+  padding: 8px 0;
+  border-color: var(--border-subtle);
+}
+.settings-dialog .settings-content .backup-list small {
+  font-size: 11px;
+  color: var(--muted);
+}
+.settings-dialog .settings-content .about-product {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  font-size: 11px;
+}
+.settings-dialog .about-product .about-app-icon {
+  width: 42px;
+  height: 42px;
+  margin: 0;
+}
+.compact-app .settings-dialog .about-product h2 {
+  margin: 0 0 2px;
+}
+.settings-dialog .settings-content .about-copy {
+  margin: 14px 0;
+  font-size: 12px;
+  line-height: 1.7;
+}
+.settings-dialog .settings-content .update-proxy {
+  margin: 8px 0 16px;
+}
+.settings-dialog .update-proxy .proxy-fields > label {
+  margin-bottom: 8px;
+}
+@media (min-width: 740px) {
+  .settings-dialog .settings-content .shortcut-list article {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(265px, 56%);
+    align-items: center;
+    gap: 4px 15px;
+  }
+  .settings-dialog .settings-content .shortcut-list header {
+    display: grid;
+    align-content: center;
+    gap: 2px;
+    margin: 0;
+  }
+  .settings-dialog .shortcut-list article > p {
+    grid-column: 1 / -1;
+  }
+  .settings-dialog .settings-content .local-calendar-settings .work {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 620px) {
+  .compact-app .settings-dialog .settings-layout > nav {
+    width: 47px;
+    padding: 10px 5px;
+  }
+  .compact-app .settings-dialog .settings-layout > nav button {
+    display: grid;
+    place-items: center;
+    padding: 0;
+    width: 100%;
+    height: 35px;
+    min-height: 35px;
+    gap: 0;
+    margin-bottom: 5px;
+  }
+  .settings-dialog .settings-layout > nav button span {
+    display: none;
+  }
+  .compact-app .settings-dialog .settings-content {
+    --settings-gutter: 14px;
+    padding-top: 14px;
+  }
+  .compact-app .settings-dialog > .dialog-header {
+    min-height: 43px;
+    padding: 7px 10px 7px 15px;
+    gap: 8px;
+  }
+  .settings-dialog .settings-content .setting-row {
+    gap: 9px;
+  }
+  .settings-dialog .settings-content .key-help {
+    font-size: 11px;
+  }
+}
+@media (max-width: 430px) {
+  .compact-app .settings-dialog .settings-content {
+    --settings-gutter: 12px;
+  }
+  .settings-dialog .settings-content .window-options {
+    gap: 5px 10px;
+  }
+  .settings-dialog .settings-content .window-options .text-button {
+    font-size: 11px;
+  }
+  .settings-dialog .settings-content .notification-check .hours {
+    margin-left: 0;
+  }
+}

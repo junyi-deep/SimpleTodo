@@ -2,7 +2,9 @@ package todo
 
 import (
 	"changeme/internal/localcalendar"
+	"crypto/sha256"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"testing"
 )
@@ -115,24 +117,26 @@ func TestExpansionAndCalendarCacheSurviveRestartWithoutTaskWrites(t *testing.T) 
 
 func TestSchemaOneMigratesWithProtectiveBackupAndPreservesTasks(t *testing.T) {
 	dir := t.TempDir()
-	e, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := mustRoot(t, e, "legacy", nil)
-	if err = e.Close(); err != nil {
-		t.Fatal(err)
-	}
+	r := Task{ID: ID()}
 	db, err := sql.Open("sqlite", sqliteURI(filepath.Join(dir, "simpletodo.db")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec("DROP TABLE task_logical_expansion;DROP INDEX idx_tasks_logical;DROP INDEX idx_tasks_series_day;ALTER TABLE tasks DROP COLUMN logical_id;ALTER TABLE tasks DROP COLUMN planned_end;ALTER TABLE tasks DROP COLUMN extended_until;ALTER TABLE tasks DROP COLUMN follow_parent;DROP TABLE notes;DROP TABLE tags;ALTER TABLE tasks DROP COLUMN tags_json;DROP INDEX idx_tasks_times;ALTER TABLE tasks DROP COLUMN ends_at;ALTER TABLE tasks DROP COLUMN starts_at;DELETE FROM schema_migrations WHERE version>=3;DROP TABLE task_expansion;DROP TABLE local_calendar_events;DROP TABLE local_calendar_config;DELETE FROM schema_migrations WHERE version=2")
+	data, err := migrations.ReadFile("migrations/001_init.sql")
+	if err == nil {
+		_, err = db.Exec(string(data))
+	}
+	if err == nil {
+		_, err = db.Exec("INSERT INTO schema_migrations VALUES(1,?,0)", fmt.Sprintf("%x", sha256.Sum256(data)))
+	}
+	if err == nil {
+		_, err = db.Exec("INSERT INTO tasks(id,root_id,title,status,sort_order,version,created_at,updated_at) VALUES(?,?,'legacy','pending',1,1,1,1)", r.ID, r.ID)
+	}
 	db.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err = Open(dir)
+	e, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -40,7 +40,11 @@ async function add() {
     const found = latest.find((t) => t.name === name),
       id = found?.id || crypto.randomUUID();
     if (!found)
-      await api("SaveTags", [...latest, { id, name, order: latest.length }]);
+      await api(
+        "SaveTagsIfCurrent",
+        [...latest, { id, name, order: latest.length }],
+        latest,
+      );
     await s.metadata();
     await s.run(() =>
       api("SetTaskTags", s.command(current.value), [

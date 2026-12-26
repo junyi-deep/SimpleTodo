@@ -113,6 +113,10 @@ func main() {
 		ws, err := e.Windows()
 		return map[string]any{"settings": settings, "version": todo.Version, "dataDir": e.Dir, "today": time.Now().Format("2006-01-02"), "focus": f, "timezone": e.Timezone(), "countdowns": cs, "windows": ws, "notices": ns, "warnings": []string{}, "autostart": false, "notificationAllowed": false, "capabilities": map[string]any{"desktopMode": false, "edgeHide": false, "platform": "preview"}}, err
 	}}
+	registerTasks(methods, e)
+	registerReview(methods, e)
+	registerCalendar(methods, e)
+	registerTime(methods, e)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {

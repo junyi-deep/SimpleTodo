@@ -20,6 +20,10 @@ import (
 )
 
 type TodoService struct {
+	quickMu            sync.Mutex
+	quickReturn        *quickReturn
+	pendingReviewNote  string
+	timeItem           map[string]string
 	settingsTab        string
 	readyWindows       map[string]bool
 	quitToken          int
@@ -563,22 +567,28 @@ func (s *TodoService) Shortcut(action, key string) error {
 		return fmt.Errorf("未知快捷键操作")
 	}
 	old := s.shortcuts[action]
-	if old == key {
+	if old == key && key != "" {
 		return nil
+	}
+	if err := s.ready(); err != nil {
+		return err
+	}
+	for other, binding := range s.shortcuts {
+		if key != "" && other != action && strings.EqualFold(key, binding) {
+			return fmt.Errorf("已被「%s」使用，保留原来的快捷键", map[string]string{"main": "显示主窗口", "quick": "快速新增", "selection": "摘录选区"}[other])
+		}
 	}
 	if key != "" {
 		err := s.app.GlobalShortcut.Register(key, func() {
 			switch action {
 			case "main":
 				s.ToggleWindow("main")
-			case "mini":
-				s.ToggleWindow("mini")
-			case "quick":
-				s.ShowWindow("quick")
+			case "quick", "selection":
+				s.captureWithShortcut(action == "selection")
 			}
 		})
 		if err != nil {
-			return err
+			return fmt.Errorf("系统或其他应用拒绝注册 %s，原绑定保留。%w", key, err)
 		}
 	}
 	if err := s.core().SaveSettings(map[string]string{"shortcut" + strings.Title(action): key}); err != nil {
@@ -593,7 +603,7 @@ func (s *TodoService) Shortcut(action, key string) error {
 	s.shortcuts[action] = key
 	return nil
 }
-func containsAction(v string) bool { return v == "main" || v == "mini" || v == "quick" }
+func containsAction(v string) bool { return v == "main" || v == "selection" || v == "quick" }
 func windowKey(view string) string {
 	switch view {
 	case "tasks", "day", "inbox", "quick":
@@ -604,6 +614,9 @@ func windowKey(view string) string {
 	return view
 }
 func (s *TodoService) ShowWindow(key string) error {
+	if key == "quick" {
+		return s.startQuick(false)
+	}
 	target := windowKey(key)
 	w := s.windows[target]
 	if w == nil {
@@ -613,9 +626,6 @@ func (s *TodoService) ShowWindow(key string) error {
 	w.Focus()
 	if target == "main" {
 		go s.checkAutomaticUpdate()
-	}
-	if key == "quick" {
-		s.app.Event.Emit("todo:quick-entry")
 	}
 	return nil
 }
@@ -1023,9 +1033,7 @@ func (s *TodoService) core() *todo.Engine { return s.engine.Load() }
 func (s *TodoService) installEngine(e *todo.Engine) {
 	e.Changed = func() { s.app.Event.Emit("todo:changed") }
 	e.Report = func(err error) { s.app.Event.Emit("todo:error", err.Error()) }
-	e.Notify = func(n todo.Notice) error {
-		return s.ns.SendNotification(notifications.NotificationOptions{ID: n.ID, Title: "SimpleTodo", Body: n.Title, Sound: &notifications.NotificationSound{Silent: n.Silent}, Data: map[string]interface{}{"sourceId": n.SourceID, "sourceType": n.SourceType}})
-	}
+	e.Notify = s.sendTimeNotification
 	s.engine.Store(e)
 	s.startupErr.Store(nil)
 	go afterDesktopReady(s.ctx, s.desktopReady, func() { e.Run(s.ctx) })
@@ -1062,15 +1070,10 @@ func (s *TodoService) ensureVisibleWindows() {
 			if key == "mini" && s.edgeHidden {
 				b = s.edgeBounds
 			}
-			visible := false
-			for _, screen := range screens {
-				a := screen.WorkArea
-				if b.X+b.Width > a.X+12 && b.X < a.X+a.Width-12 && b.Y+b.Height > a.Y+12 && b.Y < a.Y+a.Height-12 {
-					visible = true
-					break
+			if !displayReachable(b, screens) {
+				if w.IsVisible() && s.core() != nil {
+					_ = s.core().PreserveDisplayLayout(s.captureDisplayLayout())
 				}
-			}
-			if !visible {
 				if key == "mini" {
 					s.edgeHidden = false
 				}

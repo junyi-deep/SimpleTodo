@@ -13,9 +13,14 @@ static char* readLocalCalendar(const char* idsJSON, double start, double end, in
   static EKEventStore* store = nil;
   if (!store) store = [[EKEventStore alloc] init];
   EKAuthorizationStatus status = [EKEventStore authorizationStatusForEntityType:EKEntityTypeEvent];
-  BOOL allowed = status == EKAuthorizationStatusAuthorized;
-  if (@available(macOS 14.0,*)) allowed = status == EKAuthorizationStatusFullAccess;
-  if (!allowed && request && (status == EKAuthorizationStatusNotDetermined || status == EKAuthorizationStatusWriteOnly)) {
+  BOOL allowed, canRequest = status == EKAuthorizationStatusNotDetermined;
+  if (@available(macOS 14.0,*)) {
+   allowed = status == EKAuthorizationStatusFullAccess;
+   canRequest = canRequest || status == EKAuthorizationStatusWriteOnly;
+  } else {
+   allowed = status == EKAuthorizationStatusAuthorized;
+  }
+  if (!allowed && request && canRequest) {
    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
    __block BOOL granted = NO;
    void (^completion)(BOOL,NSError*) = ^(BOOL yes,NSError* error) { granted=yes;dispatch_semaphore_signal(sem); };
@@ -34,10 +39,18 @@ static char* readLocalCalendar(const char* idsJSON, double start, double end, in
   NSMutableArray* events=[NSMutableArray array];
   if (chosen.count) {
    NSPredicate* pred=[store predicateForEventsWithStartDate:[NSDate dateWithTimeIntervalSince1970:start] endDate:[NSDate dateWithTimeIntervalSince1970:end] calendars:chosen];
+   NSDateFormatter* fmt=[[[NSDateFormatter alloc] init] autorelease];
+   fmt.locale=[[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"] autorelease];
+   fmt.dateFormat=@"yyyy-MM-dd HH:mm";
    for (EKEvent* ev in [store eventsMatchingPredicate:pred]) {
+    if (ev.status == EKEventStatusCanceled) continue;
+    fmt.timeZone=ev.timeZone ?: [NSTimeZone localTimeZone];
+    NSString *originA=[fmt stringFromDate:ev.startDate], *originB=[fmt stringFromDate:ev.endDate];
+    NSString *stable=ev.calendarItemExternalIdentifier ?: ev.calendarItemIdentifier;
+    if (ev.hasRecurrenceRules || ev.isDetached) stable=[NSString stringWithFormat:@"%@:%0.f",stable,ev.occurrenceDate.timeIntervalSince1970*1000];
     if (events.count>=10000) return strdup("{\"error\":\"日程过多，请缩小读取范围\"}");
     NSString* ident=[NSString stringWithFormat:@"%@:%@:%0.f",ev.calendar.calendarIdentifier,ev.calendarItemIdentifier,ev.startDate.timeIntervalSince1970*1000];
-    [events addObject:@{@"id":ident,@"calendarId":ev.calendar.calendarIdentifier,@"title":ev.title?:@"未命名日程",@"location":ev.location?:@"",@"start":@((long long)(ev.startDate.timeIntervalSince1970*1000)),@"end":@((long long)(ev.endDate.timeIntervalSince1970*1000)),@"allDay":@(ev.allDay)}];
+    [events addObject:@{@"id":ident,@"calendarId":ev.calendar.calendarIdentifier,@"title":ev.title?:@"未命名日程",@"location":ev.location?:@"",@"start":@((long long)(ev.startDate.timeIntervalSince1970*1000)),@"end":@((long long)(ev.endDate.timeIntervalSince1970*1000)),@"allDay":@(ev.allDay),@"stableId":stable,@"free":@(ev.availability==EKEventAvailabilityFree),@"zone":fmt.timeZone.name,@"originStart":originA,@"originEnd":originB,@"day":ev.allDay?[originA substringToIndex:10]:@"",@"until":ev.allDay?[originB substringToIndex:10]:@""}];
    }
   }
   NSData* out=[NSJSONSerialization dataWithJSONObject:@{@"calendars":calendars,@"events":events} options:0 error:nil];

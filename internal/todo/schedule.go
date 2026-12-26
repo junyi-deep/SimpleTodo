@@ -6,12 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 )
 
-func syncReminder(tx *sql.Tx, t Task, now int64) error {
-	if _, err := tx.Exec("UPDATE notification_jobs SET state='cancelled' WHERE source_type='task' AND source_id=? AND state='pending' AND (generation<>? OR ?<>'pending' OR ? IS NULL)", t.ID, t.ReminderGeneration, t.Status, t.RemindAt); err != nil {
+func syncLegacyReminder(tx *sql.Tx, t Task, now int64) error {
+	if _, err := tx.Exec("UPDATE notification_jobs SET state='cancelled' WHERE source_type='task' AND source_id=? AND state IN ('pending','quiet') AND (generation<>? OR ?<>'pending' OR ? IS NULL)", t.ID, t.ReminderGeneration, t.Status, t.RemindAt); err != nil {
 		return err
 	}
 	if t.RemindAt == nil || t.Status != "pending" {
@@ -537,8 +536,10 @@ func (e *Engine) Tick() error {
 		e.signal()
 	}
 	ms := now.UnixMilli()
-	if _, err := e.db.Exec("UPDATE focus_sessions SET state='completed',finished_at=? WHERE state='running' AND deadline_at<=?", ms, ms); err != nil {
+	if res, err := e.db.Exec("UPDATE focus_sessions SET state='completed',finished_at=deadline_at,remaining_seconds=0,net_seconds=duration_seconds WHERE state='running' AND deadline_at<=?", ms); err != nil {
 		return err
+	} else if count, _ := res.RowsAffected(); count > 0 {
+		e.signal()
 	}
 	rows, err := e.db.Query("SELECT id,source_type,source_id,state,fire_at,title FROM notification_jobs WHERE state='pending' AND fire_at<=? ORDER BY fire_at", ms)
 	if err != nil {
@@ -554,14 +555,27 @@ func (e *Engine) Tick() error {
 		jobs = append(jobs, n)
 	}
 	rows.Close()
+	options, err := e.reminderOptions()
+	if err != nil {
+		return err
+	}
+	quiet := options.quietAt(now)
 	missed := []Notice{}
+	if !quiet {
+		if result, er := e.db.Exec("UPDATE notification_jobs SET state='missed' WHERE state='quiet'"); er != nil {
+			return er
+		} else if count, _ := result.RowsAffected(); count > 0 {
+			_ = e.sendNotice(Notice{ID: "quiet-" + fmt.Sprint(ms), Title: fmt.Sprintf("安静时段有 %d 条提醒待处理", count)}, options)
+			e.signal()
+		}
+	}
 	for _, n := range jobs {
 		valid := 0
 		switch n.SourceType {
 		case "task":
-			err = e.db.QueryRow("SELECT count(*) FROM tasks t JOIN notification_jobs j ON j.source_id=t.id WHERE j.id=? AND t.parent_id IS NULL AND t.status='pending' AND j.generation=t.reminder_generation AND t.remind_at=j.fire_at", n.ID).Scan(&valid)
+			err = e.db.QueryRow("SELECT count(*) FROM tasks t JOIN tasks r ON r.id=t.root_id JOIN notification_jobs j ON j.source_id=t.id LEFT JOIN reminder_rules a ON a.logical_id=t.logical_id WHERE j.id=? AND r.status='pending' AND t.status='pending' AND (j.cycle_key LIKE 'snooze:%' OR (j.generation=t.reminder_generation AND t.remind_at=j.fire_at) OR (j.generation=a.generation AND j.cycle_key LIKE 'rule:%' AND t.follow_parent=0))", n.ID).Scan(&valid)
 		case "focus":
-			err = e.db.QueryRow("SELECT count(*) FROM focus_sessions f JOIN notification_jobs j ON j.source_id=f.id WHERE j.id=? AND f.state IN ('running','completed') AND f.deadline_at=j.fire_at", n.ID).Scan(&valid)
+			err = e.db.QueryRow("SELECT count(*) FROM focus_sessions f JOIN notification_jobs j ON j.source_id=f.id WHERE j.id=? AND f.state IN ('running','completed') AND (f.deadline_at=j.fire_at OR j.cycle_key LIKE 'snooze:%')", n.ID).Scan(&valid)
 		case "countdown":
 			err = e.db.QueryRow("SELECT count(*) FROM countdowns c JOIN notification_jobs j ON j.source_id=c.id WHERE j.id=? AND c.enabled=1 AND c.generation=j.generation", n.ID).Scan(&valid)
 		}
@@ -575,6 +589,19 @@ func (e *Engine) Tick() error {
 			continue
 		}
 
+		if quiet {
+			var allowed int
+			if n.SourceType == "task" {
+				_ = e.db.QueryRow("SELECT allow_quiet FROM reminder_rules a JOIN tasks t ON t.logical_id=a.logical_id WHERE t.id=?", n.SourceID).Scan(&allowed)
+			}
+			if allowed == 0 {
+				if _, err = e.db.Exec("UPDATE notification_jobs SET state='quiet' WHERE id=?", n.ID); err != nil {
+					return err
+				}
+				e.signal()
+				continue
+			}
+		}
 		if n.FireAt < ms-24*int64(time.Hour/time.Millisecond) {
 			_, err = e.db.Exec("UPDATE notification_jobs SET state='expired' WHERE id=? AND state='pending'", n.ID)
 			if err != nil {
@@ -598,7 +625,7 @@ func (e *Engine) Tick() error {
 		_ = e.db.QueryRow("SELECT value_json FROM settings WHERE key='sound'").Scan(&sound)
 		n.Silent = sound == "false"
 		state := "submitted"
-		if e.Notify == nil || e.Notify(n) != nil {
+		if e.sendNotice(n, options) != nil {
 			state = "failed"
 		}
 		if _, err = e.db.Exec("UPDATE notification_jobs SET state=?,submitted_at=? WHERE id=?", state, ms, n.ID); err != nil {
@@ -613,7 +640,7 @@ func (e *Engine) Tick() error {
 			}
 		}
 		if e.Notify != nil {
-			_ = e.Notify(Notice{ID: "missed-" + fmt.Sprint(ms), Title: fmt.Sprintf("错过 %d 条提醒，请在 SimpleTodo 中查看", len(missed))})
+			_ = e.sendNotice(Notice{ID: "missed-" + fmt.Sprint(ms), Title: fmt.Sprintf("错过 %d 条提醒，请在 SimpleTodo 中查看", len(missed))}, options)
 		}
 		e.signal()
 	}
@@ -626,7 +653,7 @@ func (e *Engine) Tick() error {
 func (e *Engine) Notices() ([]Notice, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	rows, err := e.db.Query("SELECT id,source_type,source_id,state,fire_at,title FROM notification_jobs WHERE state IN ('missed','expired','failed','uncertain') ORDER BY fire_at DESC LIMIT 200")
+	rows, err := e.db.Query("SELECT id,source_type,source_id,state,fire_at,title FROM notification_jobs WHERE state IN ('missed','expired','failed','uncertain','quiet') ORDER BY fire_at DESC LIMIT 200")
 	if err != nil {
 		return nil, err
 	}
@@ -644,258 +671,8 @@ func (e *Engine) Notices() ([]Notice, error) {
 func (e *Engine) DismissNotices() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	_, err := e.db.Exec("UPDATE notification_jobs SET state='dismissed' WHERE state IN ('missed','expired','failed','uncertain')")
+	_, err := e.db.Exec("UPDATE notification_jobs SET state='dismissed' WHERE state IN ('missed','expired','failed','uncertain','quiet')")
 	return err
-}
-func (e *Engine) ActiveFocus() (*Focus, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return activeFocus(e.db)
-}
-func activeFocus(db interface{ QueryRow(string, ...any) *sql.Row }) (*Focus, error) {
-	var f Focus
-	err := db.QueryRow("SELECT id,task_id,task_title_snapshot,duration_seconds,remaining_seconds,deadline_at,state,started_at,finished_at FROM focus_sessions ORDER BY CASE WHEN state IN ('running','paused') THEN 0 ELSE 1 END,started_at DESC,rowid DESC LIMIT 1").Scan(&f.ID, &f.TaskID, &f.Title, &f.Duration, &f.Remaining, &f.Deadline, &f.State, &f.StartedAt, &f.FinishedAt)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	return &f, err
-}
-func (e *Engine) FocusAction(action string, minutes int, taskID *string) (*Focus, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	tx, err := e.db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	f, err := activeFocus(tx)
-	if err != nil {
-		return nil, err
-	}
-	now := e.now().UnixMilli()
-	switch action {
-	case "start":
-		if minutes < 1 || minutes > 180 {
-			return nil, fail("VALIDATION_ERROR", "专注时长为 1—180 分钟")
-		}
-		if f != nil && (f.State == "running" || f.State == "paused") {
-			return nil, fail("CONFLICT", "已有专注，请先继续或停止")
-		}
-		title := "自由专注"
-		if taskID != nil {
-			if err = e.materializeTx(tx, *taskID); err != nil {
-				return nil, err
-			}
-			if err = tx.QueryRow("SELECT title FROM tasks WHERE id=? AND parent_id IS NULL AND status<>'skipped'", *taskID).Scan(&title); err != nil {
-				return nil, fail("NOT_FOUND", "关联任务不存在")
-			}
-		}
-		f = &Focus{ID: ID(), TaskID: taskID, Title: title, Duration: minutes * 60, Remaining: minutes * 60, Deadline: now + int64(minutes)*60000, State: "running", StartedAt: now}
-	case "pause":
-		if f == nil || f.State != "running" {
-			return nil, fail("CONFLICT", "没有运行中的专注")
-		}
-		if f.Deadline <= now {
-			f.State = "completed"
-			f.Remaining = 0
-			f.FinishedAt = ptr(now)
-			break
-		}
-		f.Remaining = int((f.Deadline - now + 999) / 1000)
-		if f.Remaining < 0 {
-			f.Remaining = 0
-		}
-		f.State = "paused"
-	case "resume":
-		if f == nil || f.State != "paused" {
-			return nil, fail("CONFLICT", "没有暂停的专注")
-		}
-		f.Deadline = now + int64(f.Remaining)*1000
-		f.State = "running"
-	case "stop":
-		if f == nil {
-			return nil, fail("NOT_FOUND", "没有专注")
-		}
-		f.State = "stopped"
-		f.FinishedAt = ptr(now)
-	default:
-		return nil, fail("VALIDATION_ERROR", "未知操作")
-	}
-	_, err = tx.Exec("INSERT INTO focus_sessions VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET remaining_seconds=excluded.remaining_seconds,deadline_at=excluded.deadline_at,state=excluded.state,finished_at=excluded.finished_at", f.ID, f.TaskID, f.Title, f.Duration, f.Remaining, f.Deadline, f.State, f.StartedAt, f.FinishedAt)
-	if err != nil {
-		return nil, err
-	}
-	if f.State != "completed" {
-		if _, err = tx.Exec("UPDATE notification_jobs SET state='cancelled' WHERE source_type='focus' AND source_id=? AND state='pending'", f.ID); err != nil {
-			return nil, err
-		}
-	}
-	if f.State == "running" {
-		_, err = tx.Exec("INSERT INTO notification_jobs(id,source_type,source_id,generation,cycle_key,fire_at,state,title) VALUES(?,'focus',?,?,?,?,'pending',?) ON CONFLICT(source_type,source_id,generation,cycle_key) DO UPDATE SET state='pending',fire_at=excluded.fire_at", ID(), f.ID, 0, fmt.Sprint(f.Deadline), f.Deadline, "专注完成 · "+f.Title)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err = revisionTx(tx); err != nil {
-		return nil, err
-	}
-	if err = tx.Commit(); err == nil {
-		e.signal()
-	}
-	return f, err
-}
-func countdowns(db interface {
-	Query(string, ...any) (*sql.Rows, error)
-}) ([]Countdown, error) {
-	rows, err := db.Query("SELECT * FROM countdowns ORDER BY target_at,id")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []Countdown{}
-	for rows.Next() {
-		var c Countdown
-		if err = rows.Scan(&c.ID, &c.Name, &c.AllDay, &c.AnchorDate, &c.AnchorTime, &c.Target, &c.Zone, &c.Frequency, &c.Enabled, &c.Offset, &c.Generation); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-func (e *Engine) Countdowns() ([]Countdown, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return countdowns(e.db)
-}
-func saveCountdown(tx *sql.Tx, c Countdown, now int64) error {
-	_, err := tx.Exec("INSERT INTO countdowns VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,all_day=excluded.all_day,anchor_local_date=excluded.anchor_local_date,anchor_local_time=excluded.anchor_local_time,target_at=excluded.target_at,timezone=excluded.timezone,repeat_frequency=excluded.repeat_frequency,enabled=excluded.enabled,reminder_offset_seconds=excluded.reminder_offset_seconds,generation=excluded.generation", c.ID, c.Name, c.AllDay, c.AnchorDate, c.AnchorTime, c.Target, c.Zone, c.Frequency, c.Enabled, c.Offset, c.Generation)
-	if err != nil {
-		return err
-	}
-	if _, err = tx.Exec("UPDATE notification_jobs SET state='cancelled' WHERE source_type='countdown' AND source_id=? AND state='pending'", c.ID); err != nil {
-		return err
-	}
-	if !c.Enabled {
-		return nil
-	}
-	_, err = tx.Exec("INSERT INTO notification_jobs(id,source_type,source_id,generation,cycle_key,fire_at,state,title) VALUES(?,'countdown',?,?,?,?,'pending',?) ON CONFLICT(source_type,source_id,generation,cycle_key) DO UPDATE SET state=CASE WHEN notification_jobs.state='cancelled' AND excluded.fire_at>? THEN 'pending' ELSE notification_jobs.state END", ID(), c.ID, c.Generation, fmt.Sprint(c.Target), c.Target-int64(c.Offset)*1000, "事项提醒 · "+c.Name, now)
-	return err
-}
-func (e *Engine) SaveCountdown(c Countdown) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	c.Name = strings.TrimSpace(c.Name)
-	if c.Name == "" || len([]rune(c.Name)) > 500 {
-		return fail("VALIDATION_ERROR", "请填写事项名称")
-	}
-	if !contains([]string{"none", "daily", "weekly", "monthly"}, c.Frequency) || c.Offset < 0 || c.Offset > 86400 {
-		return fail("VALIDATION_ERROR", "倒计时配置不正确")
-	}
-	if c.Target <= e.now().UnixMilli() {
-		return fail("VALIDATION_ERROR", "目标时间必须在未来")
-	}
-	if c.ID == "" {
-		c.ID = ID()
-	}
-	var gen int
-	_ = e.db.QueryRow("SELECT generation FROM countdowns WHERE id=?", c.ID).Scan(&gen)
-	c.Generation = gen + 1
-	t := time.UnixMilli(c.Target).In(e.location())
-	c.AnchorDate = t.Format("2006-01-02")
-	c.AnchorTime = t.Format("15:04")
-	c.Zone = e.Timezone()
-	tx, err := e.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err = saveCountdown(tx, c, e.now().UnixMilli()); err != nil {
-		return err
-	}
-	if err = revisionTx(tx); err != nil {
-		return err
-	}
-	if err = tx.Commit(); err == nil {
-		e.signal()
-	}
-	return err
-}
-func (e *Engine) DeleteCountdown(id string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	tx, err := e.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err = tx.Exec("UPDATE notification_jobs SET state='cancelled' WHERE source_type='countdown' AND source_id=? AND state='pending'", id); err != nil {
-		return err
-	}
-	if _, err = tx.Exec("DELETE FROM countdowns WHERE id=?", id); err != nil {
-		return err
-	}
-	if err = revisionTx(tx); err != nil {
-		return err
-	}
-	if err = tx.Commit(); err == nil {
-		e.signal()
-	}
-	return err
-}
-func (e *Engine) advanceCountdowns(now time.Time) error {
-	cs, err := countdowns(e.db)
-	if err != nil {
-		return err
-	}
-	for _, c := range cs {
-		if !c.Enabled || c.Target > now.UnixMilli() || c.Frequency == "none" {
-			continue
-		}
-		anchor, er := wallTime(c.AnchorDate, c.AnchorTime, e.location())
-		if er != nil {
-			return er
-		}
-		next := anchor
-		for n := 1; next.UnixMilli() <= now.UnixMilli(); n++ {
-			switch c.Frequency {
-			case "daily":
-				next = anchor.AddDate(0, 0, n)
-			case "weekly":
-				next = anchor.AddDate(0, 0, n*7)
-			case "monthly":
-				base := time.Date(anchor.Year(), anchor.Month()+time.Month(n), 1, anchor.Hour(), anchor.Minute(), 0, 0, e.location())
-				last := base.AddDate(0, 1, -1).Day()
-				day := anchor.Day()
-				if day > last {
-					day = last
-				}
-				next = time.Date(base.Year(), base.Month(), day, base.Hour(), base.Minute(), 0, 0, e.location())
-			}
-		}
-		next, er = wallTime(next.Format("2006-01-02"), c.AnchorTime, e.location())
-		if er != nil {
-			return er
-		}
-		c.Zone = e.Timezone()
-		c.Target = next.UnixMilli()
-		c.Generation++
-		tx, er := e.db.Begin()
-		if er != nil {
-			return er
-		}
-		if er = saveCountdown(tx, c, e.now().UnixMilli()); er == nil {
-			er = revisionTx(tx)
-		}
-		if er != nil {
-			tx.Rollback()
-			return er
-		}
-		if er = tx.Commit(); er != nil {
-			return er
-		}
-		e.signal()
-	}
-	return nil
 }
 func sortedTree(m map[string]Task) []Task {
 	children := make(map[string][]Task)

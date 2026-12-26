@@ -153,15 +153,19 @@ func (e *Engine) materializeTx(tx *sql.Tx, ids ...string) error {
 		if err = validateTree(tree); err != nil {
 			return err
 		}
+		var root Task
 		for _, t := range tree {
 			if err = putTask(tx, t); err != nil {
 				return err
 			}
 			if t.ParentID == nil {
-				if err = syncReminder(tx, t, e.now().UnixMilli()); err != nil {
-					return err
-				}
+				root = t
 			}
+		}
+		// Independent steps can have their own reminders. Insert every
+		// sibling before resolving the tree, regardless of Go map order.
+		if err = syncReminder(tx, root, e.now().UnixMilli()); err != nil {
+			return err
 		}
 	}
 	return nil

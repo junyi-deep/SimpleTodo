@@ -12,7 +12,26 @@ export interface Note {
   updatedAt: number;
   version: number;
 }
+export interface ReminderRule {
+  kind: "daily" | "once" | "start" | "end";
+  fireAt: number;
+  minutes: number;
+  clock: string;
+  allowQuiet: boolean;
+  taskId: string;
+}
+export interface TaskDetails {
+  description: string;
+  estimate: number;
+  waitingFor: string;
+  followUp: string;
+  sourceUrl: string;
+  version: number;
+  files: number;
+}
 export interface Task {
+  details?: TaskDetails;
+  alarm?: ReminderRule;
   logicalId?: string;
   plannedEnd?: number | null;
   extendedUntil?: number | null;
@@ -64,13 +83,32 @@ export interface LocalCalendarState {
   lastSync: number;
   events: LocalCalendarEvent[];
 }
+export interface TaskFilter {
+  text: string;
+  tags: string[];
+  exclude: string[];
+  mode: string;
+  hideCompleted: boolean;
+  schedule: string;
+  waiting: string;
+}
 export interface Query {
+  filter?: TaskFilter;
   view: string;
   date: string;
   end: string;
   limit: number;
 }
 export interface Snapshot {
+  followUps?: {
+    id: string;
+    title: string;
+    day: string;
+    context: string;
+    snippet: string;
+  }[];
+  matches?: string[];
+  ranks?: Record<string, number>;
   tasks: Task[];
   counts: Record<string, number>;
   revision: string;
@@ -78,6 +116,10 @@ export interface Snapshot {
   truncated: boolean;
 }
 export interface Focus {
+  netSeconds: number;
+  adjusted: boolean;
+  isBreak: boolean;
+  awaySeconds: number;
   id: string;
   taskId: string | null;
   title: string;
@@ -89,6 +131,10 @@ export interface Focus {
   finishedAt: number | null;
 }
 export interface Countdown {
+  alarm: string;
+  shortMonth: string;
+  archived: boolean;
+  onCalendar: boolean;
   id: string;
   name: string;
   allDay: boolean;

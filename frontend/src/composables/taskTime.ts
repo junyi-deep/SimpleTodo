@@ -1,4 +1,4 @@
-import { computed, ref } from "vue";
+import { computed, ref, unref, type MaybeRef } from "vue";
 import { dayString, type Task } from "../api/types";
 
 export function localMinute(ms: number) {
@@ -7,34 +7,43 @@ export function localMinute(ms: number) {
 }
 
 // Keep seconds and milliseconds intact when a minute-precision field is untouched.
-export function useTaskTime(task: Task) {
-  const originalStart = task.startAt || task.createdAt;
-  const originalEnd =
-    task.plannedEnd === undefined ? task.endAt : task.plannedEnd;
-  const start = ref(localMinute(originalStart));
-  const end = ref(originalEnd ? localMinute(originalEnd) : "");
-  const follow = ref(!!task.followParent);
+export function useTaskTime(task: MaybeRef<Task>) {
+  const originalStart = computed(
+    () => unref(task).startAt || unref(task).createdAt,
+  );
+  const originalEnd = computed(() => {
+    const value = unref(task);
+    return value.plannedEnd === undefined ? value.endAt : value.plannedEnd;
+  });
+  const start = ref(localMinute(originalStart.value));
+  const end = ref(originalEnd.value ? localMinute(originalEnd.value) : "");
+  const follow = ref(!!unref(task).followParent);
   const span = computed(() =>
     follow.value
-      ? { start: originalStart, end: originalEnd, followParent: true }
+      ? {
+          start: originalStart.value,
+          end: originalEnd.value,
+          followParent: true,
+        }
       : {
           start:
-            start.value === localMinute(originalStart)
-              ? originalStart
+            start.value === localMinute(originalStart.value)
+              ? originalStart.value
               : new Date(start.value).getTime(),
           end: !end.value
             ? null
-            : originalEnd && end.value === localMinute(originalEnd)
-              ? originalEnd
+            : originalEnd.value && end.value === localMinute(originalEnd.value)
+              ? originalEnd.value
               : new Date(end.value).getTime(),
           followParent: false,
         },
   );
   const spanChanged = computed(
     () =>
-      follow.value !== !!task.followParent ||
+      follow.value !== !!unref(task).followParent ||
       (!follow.value &&
-        (span.value.start !== originalStart || span.value.end !== originalEnd)),
+        (span.value.start !== originalStart.value ||
+          span.value.end !== originalEnd.value)),
   );
   const valid = computed(
     () =>

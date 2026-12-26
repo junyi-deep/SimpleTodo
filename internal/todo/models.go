@@ -8,11 +8,13 @@ import (
 )
 
 type Task struct {
-	LogicalID     string    `json:"logicalId"`
-	PlannedEnd    *int64    `json:"plannedEnd"`
-	ExtendedUntil *int64    `json:"extendedUntil"`
-	FollowParent  bool      `json:"followParent"`
-	Progress      *Progress `json:"progress,omitempty"`
+	Alarm         *ReminderRule `json:"alarm,omitempty"`
+	Details       *TaskDetails  `json:"details,omitempty"`
+	LogicalID     string        `json:"logicalId"`
+	PlannedEnd    *int64        `json:"plannedEnd"`
+	ExtendedUntil *int64        `json:"extendedUntil"`
+	FollowParent  bool          `json:"followParent"`
+	Progress      *Progress     `json:"progress,omitempty"`
 
 	StartAt            int64    `json:"startAt"`
 	EndAt              *int64   `json:"endAt"`
@@ -47,12 +49,16 @@ type Progress struct {
 	Hidden int `json:"hidden"`
 }
 type Query struct {
-	View  string `json:"view"`
-	Date  string `json:"date"`
-	End   string `json:"end"`
-	Limit int    `json:"limit"`
+	Filter *TaskFilter `json:"filter,omitempty"`
+	View   string      `json:"view"`
+	Date   string      `json:"date"`
+	End    string      `json:"end"`
+	Limit  int         `json:"limit"`
 }
 type Snapshot struct {
+	FollowUps []SearchResult `json:"followUps,omitempty"`
+	Matches   []string       `json:"matches,omitempty"`
+	Ranks     map[string]int `json:"ranks,omitempty"`
 	Tasks     []Task         `json:"tasks"`
 	Counts    map[string]int `json:"counts"`
 	Revision  string         `json:"revision"`
@@ -65,27 +71,34 @@ type TaskSpan struct {
 	End          *int64 `json:"end"`
 }
 type Command struct {
-	TargetVersion   string    `json:"targetVersion,omitempty"`
-	StopPeriod      bool      `json:"stopPeriod,omitempty"`
-	AllowDailyMove  bool      `json:"allowDailyMove,omitempty"`
-	Span            *TaskSpan `json:"span,omitempty"`
-	RepeatRule      *Rule     `json:"repeatRule,omitempty"`
-	Following       bool      `json:"following,omitempty"`
-	CommandID       string    `json:"commandId"`
-	ID              string    `json:"id"`
-	RootID          string    `json:"rootId"`
-	ParentID        *string   `json:"parentId"`
-	ExpectedVersion string    `json:"expectedVersion"`
-	Title           string    `json:"title"`
-	Description     string    `json:"description"`
-	Date            *string   `json:"date"`
-	Color           string    `json:"color"`
-	Postpone        string    `json:"postpone"`
-	RemindAt        *int64    `json:"remindAt"`
-	ReminderTime    *string   `json:"reminderTime"`
-	Completed       bool      `json:"completed"`
-	BeforeID        string    `json:"beforeId"`
-	AfterID         string    `json:"afterId"`
+	Lines           []BranchLine    `json:"lines,omitempty"`
+	Alarm           *ReminderRule   `json:"alarm,omitempty"`
+	Calendar        *CalendarChange `json:"calendar,omitempty"`
+	Details         *DetailEdit     `json:"details,omitempty"`
+	Unscheduled     bool            `json:"unscheduled,omitempty"`
+	TagIDs          []string        `json:"tagIds,omitempty"`
+	CaptureTags     []string        `json:"captureTags,omitempty"`
+	TargetVersion   string          `json:"targetVersion,omitempty"`
+	StopPeriod      bool            `json:"stopPeriod,omitempty"`
+	AllowDailyMove  bool            `json:"allowDailyMove,omitempty"`
+	Span            *TaskSpan       `json:"span,omitempty"`
+	RepeatRule      *Rule           `json:"repeatRule,omitempty"`
+	Following       bool            `json:"following,omitempty"`
+	CommandID       string          `json:"commandId"`
+	ID              string          `json:"id"`
+	RootID          string          `json:"rootId"`
+	ParentID        *string         `json:"parentId"`
+	ExpectedVersion string          `json:"expectedVersion"`
+	Title           string          `json:"title"`
+	Description     string          `json:"description"`
+	Date            *string         `json:"date"`
+	Color           string          `json:"color"`
+	Postpone        string          `json:"postpone"`
+	RemindAt        *int64          `json:"remindAt"`
+	ReminderTime    *string         `json:"reminderTime"`
+	Completed       bool            `json:"completed"`
+	BeforeID        string          `json:"beforeId"`
+	AfterID         string          `json:"afterId"`
 }
 type Rule struct {
 	ID               string  `json:"id"`
@@ -106,6 +119,10 @@ type RepeatRequest struct {
 	Following bool    `json:"following"`
 }
 type Focus struct {
+	NetSeconds int     `json:"netSeconds"`
+	Adjusted   bool    `json:"adjusted"`
+	Break      bool    `json:"isBreak"`
+	Away       int     `json:"awaySeconds"`
 	ID         string  `json:"id"`
 	TaskID     *string `json:"taskId"`
 	Title      string  `json:"title"`
@@ -117,6 +134,10 @@ type Focus struct {
 	FinishedAt *int64  `json:"finishedAt"`
 }
 type Countdown struct {
+	Alarm      string `json:"alarm"`
+	ShortMonth string `json:"shortMonth"`
+	Archived   bool   `json:"archived"`
+	OnCalendar bool   `json:"onCalendar"`
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	AllDay     bool   `json:"allDay"`
@@ -176,18 +197,20 @@ type Job struct {
 	Title      string `json:"title"`
 }
 type Transfer struct {
-	Tags        []Tag             `json:"tags"`
-	SourceStart *string           `json:"sourceStart,omitempty"`
-	Series      []Series          `json:"series"`
-	Jobs        []Job             `json:"notificationJobs"`
-	Version     int               `json:"formatVersion"`
-	AppVersion  string            `json:"appVersion"`
-	ExportedAt  int64             `json:"exportedAt"`
-	Tasks       []Task            `json:"tasks"`
-	Rules       []Rule            `json:"rules"`
-	Focus       []Focus           `json:"focus"`
-	Countdowns  []Countdown       `json:"countdowns"`
-	Settings    map[string]string `json:"settings"`
+	Details       map[string]PortableDetails `json:"taskDetails,omitempty"`
+	ReminderRules map[string]ReminderRule    `json:"reminderRules,omitempty"`
+	Tags          []Tag                      `json:"tags"`
+	SourceStart   *string                    `json:"sourceStart,omitempty"`
+	Series        []Series                   `json:"series"`
+	Jobs          []Job                      `json:"notificationJobs"`
+	Version       int                        `json:"formatVersion"`
+	AppVersion    string                     `json:"appVersion"`
+	ExportedAt    int64                      `json:"exportedAt"`
+	Tasks         []Task                     `json:"tasks"`
+	Rules         []Rule                     `json:"rules"`
+	Focus         []Focus                    `json:"focus"`
+	Countdowns    []Countdown                `json:"countdowns"`
+	Settings      map[string]string          `json:"settings"`
 }
 type Preview struct {
 	Token     string   `json:"token"`

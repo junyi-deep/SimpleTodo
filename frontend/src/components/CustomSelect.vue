@@ -20,7 +20,7 @@ const props = defineProps<{
   searchable?: boolean;
   searchPlaceholder?: string;
 }>();
-const emit = defineEmits(["update:modelValue", "change"]);
+const emit = defineEmits(["update:modelValue", "change", "search"]);
 const slots = useSlots(),
   attrs = useAttrs(),
   id = useId();
@@ -69,6 +69,7 @@ function visibleItems() {
 watch(
   search,
   () => {
+    emit("search", search.value);
     active.value = Math.max(
       0,
       visibleItems().findIndex((item) => !item.disabled),
@@ -267,6 +268,11 @@ onUnmounted(() => {
           type="button"
           role="option"
           :aria-selected="String(item.value) === String(modelValue)"
+          :data-tip="
+            (String(item.value) === String(modelValue)
+              ? '当前选项 '
+              : '选择 ') + item.label
+          "
           :disabled="item.disabled"
           :data-active="active === i"
           @pointermove="active = i"

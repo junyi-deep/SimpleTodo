@@ -145,11 +145,21 @@ test("无更多菜单、标题省略完整提示、提醒气泡保存和移除",
     path: "../.impeccable/review/redesign-reminder.png",
     animations: "disabled",
   });
-  const d = new Date(Date.now() + 3600000),
-    value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}T${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  d.setHours(0, 10, 0, 0);
+  const value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}T${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
   await popover.getByLabel("提醒时间").fill(value);
+  await expect(popover.getByRole("button", { name: "仅一次" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
   await popover.getByRole("button", { name: "保存提醒", exact: true }).click();
   await expect(target.locator(".task-reminder")).toBeVisible();
+  const saved = (await call(request, "ReadTree", task.id))[0];
+  expect(saved.alarm.kind).toBe("once");
+  expect(saved.alarm.fireAt).toBe(d.getTime());
+  expect(saved.endAt).toBe(task.endAt);
   await target.hover();
   await target.getByLabel("设置提醒", { exact: true }).click();
   await popover.getByRole("button", { name: "移除提醒", exact: true }).click();

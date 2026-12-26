@@ -93,11 +93,7 @@ func main() {
 		}
 	}()
 
-	// Notification callbacks never mutate task state implicitly.
-	ns.OnNotificationResponse(func(result notifications.NotificationResult) {
-		_ = s.ShowWindow("main")
-		app.Event.Emit("todo:notification", result.Response.UserInfo)
-	})
+	ns.OnNotificationResponse(s.notificationResponse)
 	background := false
 	for _, arg := range os.Args[1:] {
 		if arg == "--background" {
@@ -118,6 +114,23 @@ func main() {
 		menu.Add(item.Label).OnClick(func(ctx *application.Context) { _ = s.ShowWindow(key) })
 	}
 	menu.Add("专注时钟").OnClick(func(ctx *application.Context) { _ = s.ShowWindow("focus") })
+	toggle := menu.Add("暂停专注").SetEnabled(false).OnClick(func(_ *application.Context) {
+		if s.ready() != nil {
+			return
+		}
+		f, err := s.core().ActiveFocus()
+		if err != nil || f == nil {
+			return
+		}
+		action := "pause"
+		if f.State == "paused" {
+			action = "resume"
+		}
+		if _, err = s.core().FocusAction(action, 0, nil); err != nil {
+			s.app.Event.Emit("todo:error", err.Error())
+		}
+	})
+	go afterDesktopReady(ctx, ready, func() { s.timeTray(ctx, tray, menu, toggle) })
 	menu.AddSeparator()
 	menu.Add("退出 SimpleTodo").OnClick(func(ctx *application.Context) { s.requestQuit() })
 	tray.SetMenu(menu)
@@ -155,8 +168,8 @@ func main() {
 				app.Event.Emit("todo:error", "登录启动未能开启："+er.Error())
 			}
 		}
-		for _, action := range []string{"main", "quick"} {
-			if key := m["shortcut"+map[string]string{"main": "Main", "mini": "Mini", "quick": "Quick"}[action]]; key != "" {
+		for _, action := range []string{"main", "quick", "selection"} {
+			if key := m["shortcut"+map[string]string{"main": "Main", "selection": "Selection", "quick": "Quick"}[action]]; key != "" {
 				if er = s.Shortcut(action, key); er != nil {
 					app.Event.Emit("todo:error", er.Error())
 				}

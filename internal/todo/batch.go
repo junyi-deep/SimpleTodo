@@ -130,6 +130,17 @@ func (e *Engine) CommitBatch(token string) error {
 		}
 	}
 	now := e.now().UnixMilli()
+	roots := []string{}
+	for k := range trees {
+		roots = append(roots, k)
+	}
+	var deleted []string
+	if p.Data.AppVersion == "delete" {
+		deleted = p.BatchIDs
+	}
+	if err = recordChangeTx(tx, "批量"+map[string]string{"delete": "删除", "complete": "完成", "pending": "恢复待办"}[p.Data.AppVersion], roots, deleted, now); err != nil {
+		return err
+	}
 	completionChanged := false
 	var completedPeriods []Task
 	var updatedTemplates []map[string]Task

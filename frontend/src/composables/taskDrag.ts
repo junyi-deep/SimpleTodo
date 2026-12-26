@@ -1,6 +1,7 @@
 import { runMotion } from "./motion";
 export interface TaskProjection {
   parentId: string | null;
+  siblings?: string[];
   targetId?: string;
   after: boolean;
   depth: number;
@@ -20,13 +21,27 @@ export function cancelTaskDrag() {
   cancelCurrent?.();
 }
 // Pointer-driven preview: the DOM stays Vue-owned until the existing transactional drop handler commits.
-export function startTaskDrag(event: PointerEvent, id: string) {
+export function startTaskDrag(
+  event: PointerEvent,
+  id: string,
+  siblings?: string[],
+) {
   if (event.button !== 0 || (event.pointerType === "touch" && !event.isPrimary))
     return;
   cancelCurrent?.();
   const handle = event.currentTarget as HTMLElement;
   const source = handle.closest<HTMLElement>(".task-row,.calendar-task")!;
   const bounds = source.getBoundingClientRect();
+  const group = siblings
+    ? Array.from(
+        source
+          .closest(".task-list")!
+          .querySelectorAll<HTMLElement>("[data-node]"),
+      ).filter((t) => siblings.includes(t.dataset.node!))
+    : [source];
+  const groupHeight = Math.max(
+    ...group.map((el) => Number(el.dataset.height || 1)),
+  );
   const origin = { x: event.clientX, y: event.clientY };
   let x = origin.x,
     y = origin.y,
@@ -178,6 +193,48 @@ export function startTaskDrag(event: PointerEvent, id: string) {
     gap.dataset.parent = projection.parentId || "";
     gap.dataset.position = after ? "after" : "before";
   }
+  function projectSiblings(list: HTMLElement, under: Element) {
+    const row = under.closest<HTMLElement>("[data-node]");
+    const parentId = row?.dataset.node;
+    projection = undefined;
+    if (!parentId || !siblings || !row) {
+      clearGap();
+      ghost!.textContent = siblings?.length + " 项 · 拖到新父任务";
+      return;
+    }
+    const depth = Number(row.style.getPropertyValue("--depth")) + 1;
+    projection = { parentId, depth, after: true, siblings };
+    const reason = siblings.includes(parentId)
+      ? "不能移入自身"
+      : row.dataset.status !== "pending"
+        ? "请选择未完成任务"
+        : depth + groupHeight > 5
+          ? "移动后超过 5 层"
+          : "";
+    const title =
+      row.querySelector(".task-title")?.textContent?.trim() ||
+      row.getAttribute("aria-label")?.split("，第")[0];
+    const preview = reason || siblings.length + " 项 → " + title;
+    if (ghost!.textContent !== preview) ghost!.textContent = preview;
+    if (reason) return clearGap();
+    const rect = row.getBoundingClientRect();
+    if (!gap) {
+      gap = document.createElement("div");
+      gap.className = "task-drop-line";
+      gap.setAttribute("aria-hidden", "true");
+      document.body.append(gap);
+    }
+    gap.dataset.parent = parentId;
+    Object.assign(gap.style, {
+      left: rect.left + 31 + depth * 18 + "px",
+      top: rect.bottom + "px",
+      width:
+        Math.max(
+          20,
+          list.getBoundingClientRect().right - rect.left - 44 - depth * 18,
+        ) + "px",
+    });
+  }
   function clearTarget() {
     target?.removeAttribute("data-drop-placement");
     target?.removeAttribute("data-calendar-drop");
@@ -196,13 +253,15 @@ export function startTaskDrag(event: PointerEvent, id: string) {
       : null;
     const hit =
       list ||
-      under?.closest<HTMLElement>(".week-date,.calendar-day,.view-switch") ||
+      (!siblings &&
+        under?.closest<HTMLElement>(".week-date,.calendar-day,.view-switch")) ||
       null;
     if (target !== hit) {
       clearTarget();
       target = hit;
     }
-    if (list) projectList(list);
+    if (list && siblings) projectSiblings(list, under!);
+    else if (list) projectList(list);
     if (target?.matches(".calendar-day,.week-date"))
       target.setAttribute("data-calendar-drop", "");
     // Dwell at either horizontal edge to page without dropping the pointer preview.
@@ -254,7 +313,7 @@ export function startTaskDrag(event: PointerEvent, id: string) {
     alt = e.altKey;
     if (!started && Math.hypot(x - origin.x, y - origin.y) > 5) {
       started = true;
-      source.setAttribute("data-pointer-source", "");
+      group.forEach((el) => el.setAttribute("data-pointer-source", ""));
       document.documentElement.classList.add("task-dragging");
       ghost = source.cloneNode(true) as HTMLElement;
       ghost.removeAttribute("data-node");
@@ -274,6 +333,18 @@ export function startTaskDrag(event: PointerEvent, id: string) {
         left: "0",
         top: "0",
       });
+      if (siblings) {
+        ghost.textContent = siblings.length + " 项 · 拖到新父任务";
+        Object.assign(ghost.style, {
+          width: Math.min(238, bounds.width) + "px",
+          height: "34px",
+          padding: "7px 12px",
+          display: "block",
+          whiteSpace: "nowrap",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+        });
+      }
       document.body.append(ghost);
       frame = requestAnimationFrame(draw);
     }
@@ -288,7 +359,7 @@ export function startTaskDrag(event: PointerEvent, id: string) {
     window.removeEventListener("blur", abort);
     if (handle.hasPointerCapture(event.pointerId))
       handle.releasePointerCapture(event.pointerId);
-    source.removeAttribute("data-pointer-source");
+    group.forEach((el) => el.removeAttribute("data-pointer-source"));
     document.documentElement.classList.remove("task-dragging");
     const destination = target;
     const chosenPlacement = placement;
@@ -326,7 +397,7 @@ export function startTaskDrag(event: PointerEvent, id: string) {
         });
       }
     }
-    if (commit && started && destination) {
+    if (commit && started && destination && (!siblings || chosenProjection)) {
       const data = new DataTransfer();
       data.setData("text/plain", id);
       const drop = new DragEvent("drop", {

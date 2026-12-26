@@ -2,7 +2,39 @@ export const previewMode =
   new URLSearchParams(location.search).get("preview") === "1";
 import { requestConfirmation } from "../composables/confirmation";
 export const confirmAction = requestConfirmation;
+// Capture the local revision before dispatch. A refresh from another window
+// must never retarget the keyboard undo shortcut at somebody else's change.
+const reversible = new Set([
+  "Delete",
+  "Complete",
+  "CommitBatch",
+  "Nest",
+  "Promote",
+  "Reparent",
+  "Reorder",
+  "MoveSiblings",
+]);
+let prepareUndo: (() => () => void) | undefined;
+export function observeUndo(prepare: () => () => void) {
+  prepareUndo = prepare;
+  return () => {
+    if (prepareUndo === prepare) prepareUndo = undefined;
+  };
+}
 export async function api<T = void>(
+  method: string,
+  ...args: unknown[]
+): Promise<T> {
+  const remember =
+    reversible.has(method) || (method === "BulkEdit" && args[1] === true)
+      ? prepareUndo?.()
+      : undefined;
+  const result = await invoke<T>(method, ...args);
+  remember?.();
+  return result;
+}
+
+async function invoke<T = void>(
   method: string,
   ...args: unknown[]
 ): Promise<T> {

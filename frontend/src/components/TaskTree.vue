@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { siblingSelection } from "../composables/siblingMove";
 import {
   startTaskDrag,
   cancelTaskDrag,
@@ -17,6 +18,11 @@ import {
   CalendarDays,
   Trash2,
   Pencil,
+  FileText,
+  Paperclip,
+  Hourglass,
+  Link2,
+  Clock3,
   Tag as TagIcon,
   Check,
 } from "lucide-vue-next";
@@ -24,7 +30,6 @@ import TagPopover from "./TagPopover.vue";
 import { tagStyle } from "../composables/tags";
 import InlineTitle from "./InlineTitle.vue";
 import { canLeaveEditor } from "../composables/editorGuard";
-import TaskEditor from "./TaskEditor.vue";
 import ReminderPopover from "./ReminderPopover.vue";
 import TaskPlacement from "./TaskPlacement.vue";
 import { api, confirmAction } from "../api";
@@ -37,7 +42,6 @@ const props = defineProps<{
   matches?: Set<string>;
   peers?: Task[];
   compact?: boolean;
-  editing?: string;
   batch?: boolean;
 }>();
 const emit = defineEmits<{
@@ -61,19 +65,30 @@ const s = useTodo(),
   adding = ref<string | null>(null),
   sibling = ref<Task>(),
   placement = ref<Task | null>(null),
-  reminding = ref(false),
+  reminding = ref<Task | null>(null),
   tagging = ref<string | null>(null),
   dropHint = ref<string | null>(null),
   draggedId = ref<string | null>(null),
   rowFocus = ref(props.root.id),
   deletePending = ref<string | null>(null);
+const impact = ref<Record<string, number>>();
+async function splitPaste(t: Task, text: string) {
+  if (!(await canLeaveEditor())) return;
+  const task = s.taskMap.get(t.id);
+  if (task)
+    document.dispatchEvent(
+      new CustomEvent("todo:split-task", { detail: { task, text } }),
+    );
+}
+function inspectSteps(t: Task) {
+  s.activeTask = t.id;
+  document.dispatchEvent(new CustomEvent("todo:steps", { detail: t }));
+}
 let deleteTimer: ReturnType<typeof setTimeout>;
 watch(placement, () => {
   if (s.key === "mini") void api("SetEdgeModalBusy", !!placement.value);
 });
-const nodes = computed(() =>
-    s.snapshot.tasks.filter((t) => t.rootId === props.root.id),
-  ),
+const nodes = computed(() => s.trees.get(props.root.id) || []),
   index = computed(() => new Map(nodes.value.map((t) => [t.id, t])));
 const childMap = computed(() => {
   const map = new Map<string, Task[]>();
@@ -95,6 +110,11 @@ const visibleChildren = (id: string) =>
   children(id).filter(
     (t) =>
       (!s.hideCompleted || t.status !== "completed") &&
+      !(
+        s.query.filter?.waiting === "active" &&
+        t.details?.waitingFor &&
+        (!t.details.followUp || t.details.followUp > s.snapshot.today)
+      ) &&
       (!props.matches || props.matches.has(t.id)),
   );
 const temporaryCollapsed = ref(new Set<string>());
@@ -234,9 +254,24 @@ async function del(t: Task) {
   if (deletePending.value !== t.id) {
     resetDelete();
     deletePending.value = t.id;
-    deleteTimer = setTimeout(resetDelete, 4000);
+    impact.value = undefined;
+    try {
+      const report = await api<Record<string, number>>(
+        "DeleteImpact",
+        t.rootId,
+        t.id,
+      );
+      if (deletePending.value !== t.id) return;
+      impact.value = report;
+      deleteTimer = setTimeout(resetDelete, 5000);
+    } catch (e) {
+      resetDelete();
+      s.error = String(e);
+    }
+
     return;
   }
+  if (!impact.value) return;
   const latest = s.taskMap.get(t.id);
   if (latest) await s.remove(latest);
   resetDelete();
@@ -434,12 +469,64 @@ async function keydown(e: KeyboardEvent, t: Task) {
       ?.focus();
   }
 }
+function dragHint(t: Task) {
+  if (s.sortMode !== "manual") return "切换到手动排序后可拖动";
+  if (props.batch && s.selected.length > 1)
+    return s.selected.includes(t.id)
+      ? "拖动所选项，或在目标的移动按钮按回车"
+      : "按回车将所选任务移入「" + t.title + "」";
+  return "拖动调整顺序或层级，按 ↑ ↓ 键同级排序";
+}
+async function moveByKey(t: Task) {
+  if (s.saving || s.sortMode !== "manual") return;
+  if (props.batch && s.selected.length > 1) {
+    if (s.selected.includes(t.id))
+      return s.inform("请选择新父任务的移动按钮，按回车确认");
+    if (await canLeaveEditor())
+      await s.dropProjected(s.selected[0], {
+        parentId: t.id,
+        after: true,
+        depth: 0,
+        siblings: [...s.selected],
+      });
+    return;
+  }
+  s.inform("按 ↑ ↓ 键同级排序，按 Tab 退出");
+}
+async function sortByKey(t: Task, direction: number) {
+  if (s.saving || s.sortMode !== "manual") return;
+  if (props.batch && s.selected.length > 1)
+    return s.inform("请在目标任务的移动按钮按回车");
+  if (!canShift(t, direction))
+    return s.inform(direction < 0 ? "已是同级首项" : "已是同级末项");
+  await shift(t, direction);
+  await nextTick();
+  document
+    .querySelector<HTMLElement>(`[data-node="${t.id}"] .drag-handle`)
+    ?.focus();
+}
+function beginPointerDrag(e: PointerEvent, t: Task) {
+  if (!props.batch || s.selected.length < 2) {
+    startTaskDrag(e, t.id);
+    return;
+  }
+  if (!s.selected.includes(t.id)) {
+    s.inform("请从已选择的任务开始拖动");
+    return;
+  }
+  const error = siblingSelection(s.selected, s.taskMap);
+  if (error) {
+    s.inform(error);
+    return;
+  }
+  startTaskDrag(e, t.id, [...s.selected]);
+}
 function startDrag(e: DragEvent, t: Task) {
   if (e.isTrusted) {
     e.preventDefault();
     return;
   }
-  if (!e.dataTransfer || s.saving || props.editing || t.status !== "pending") {
+  if (!e.dataTransfer || s.saving || t.status !== "pending") {
     e.preventDefault();
     return;
   }
@@ -602,8 +689,16 @@ async function dropNode(e: DragEvent, t: Task) {
             "
           />
           <span v-if="depth && !batch" aria-hidden="true" class="tree-branch" />
-          <span
+          <button
+            type="button"
             class="drag-handle"
+            :aria-label="'移动任务 ' + t.title"
+            :disabled="
+              t.status !== 'pending' || s.saving || s.sortMode !== 'manual'
+            "
+            @keydown.up.prevent.stop="sortByKey(t, -1)"
+            @keydown.down.prevent.stop="sortByKey(t, 1)"
+            @click.stop="$event.detail === 0 && moveByKey(t)"
             :draggable="false"
             :data-drag-enabled="
               !s.saving && s.sortMode === 'manual' && t.status === 'pending'
@@ -612,13 +707,13 @@ async function dropNode(e: DragEvent, t: Task) {
             @pointerdown="
               !s.saving &&
               t.status === 'pending' &&
-              !editing &&
               s.sortMode === 'manual' &&
-              startTaskDrag($event, t.id)
+              beginPointerDrag($event, t)
             "
-            title="拖动；子任务放到节点下，按住 Alt 可同级排序"
-            ><GripVertical :size="13"
-          /></span>
+            :data-tip="dragHint(t)"
+          >
+            <GripVertical :size="13" />
+          </button>
           <button
             v-if="visibleChildren(t.id).length"
             class="tree-toggle"
@@ -653,6 +748,7 @@ async function dropNode(e: DragEvent, t: Task) {
             <InlineTitle
               v-if="s.titleEditing === t.id"
               :task="t"
+              @paste="splitPaste(t, $event)"
               @done="s.titleEditing = ''"
             />
             <button
@@ -666,38 +762,105 @@ async function dropNode(e: DragEvent, t: Task) {
               <template v-for="(part, i) in titleParts(t.title)" :key="i"
                 ><mark v-if="i % 2">{{ part }}</mark
                 ><template v-else>{{ part }}</template></template
-              ></button
-            ><small v-if="!t.parentId && t.remindAt" class="task-reminder"
-              ><Bell :size="10" />{{
-                new Date(t.remindAt).toLocaleString("zh-CN", {
-                  month: "2-digit",
-                  day: "2-digit",
-                  hour: "2-digit",
-                  minute: "2-digit",
-                })
-              }}</small
-            >
-            <small
-              v-if="t.status === 'completed' && t.completedAt"
-              class="task-time"
-              :title="
-                new Date(t.createdAt).toLocaleString() +
-                ' ~ ' +
-                new Date(t.completedAt).toLocaleString()
-              "
-              >{{ completedRange(t) }}</small
-            >
-            <small
-              v-else-if="t.extendedUntil && !t.followParent"
-              class="task-extension"
-              :title="
-                '原计划至 ' +
-                localMinute(t.plannedEnd || t.extendedUntil).replace('T', ' ')
-              "
-            >
-              <CalendarDays :size="11" />已延期至
-              {{ localMinute(t.extendedUntil).slice(5, 10).replace("-", "/") }}
-            </small>
+              >
+            </button>
+            <div class="task-metadata">
+              <small
+                v-if="
+                  t.description ||
+                  t.details?.description ||
+                  t.details?.estimate ||
+                  t.details?.waitingFor ||
+                  t.details?.sourceUrl ||
+                  t.details?.files
+                "
+                class="context-strip"
+              >
+                <button
+                  v-if="t.description || t.details?.description"
+                  class="context-open"
+                  aria-label="查看任务描述"
+                  @click.stop="emit('edit', t)"
+                >
+                  <FileText :size="11" />
+                </button>
+                <button
+                  v-if="t.details?.files"
+                  class="context-open"
+                  :aria-label="'查看 ' + t.details.files + ' 个附件'"
+                  @click.stop="emit('edit', t)"
+                >
+                  <Paperclip :size="11" />{{ t.details.files }}
+                </button>
+                <button
+                  v-if="t.details?.sourceUrl"
+                  class="context-open"
+                  aria-label="查看来源链接"
+                  @click.stop="emit('edit', t)"
+                >
+                  <Link2 :size="11" />
+                </button>
+                <span v-if="t.details?.estimate"
+                  ><Clock3 :size="11" />{{ t.details.estimate }} 分钟</span
+                >
+                <span v-if="t.details?.waitingFor"
+                  ><Hourglass :size="11" />{{
+                    t.details.followUp && t.details.followUp <= s.snapshot.today
+                      ? "需跟进"
+                      : "等待"
+                  }}
+                  {{ t.details.waitingFor }} {{ t.details.followUp }}</span
+                >
+              </small>
+              <small
+                v-if="deletePending === t.id"
+                role="status"
+                class="delete-impact"
+              >
+                <template v-if="impact"
+                  >将删除本项及 {{ impact.children }} 个子任务，其中
+                  {{ impact.done }} 项已完成 · {{ impact.reminders }} 个提醒 ·
+                  {{ impact.files }} 个附件</template
+                >
+                <template v-else>正在核对删除范围…</template>
+              </small>
+              <small v-if="t.alarm?.fireAt || t.remindAt" class="task-reminder"
+                ><Bell :size="10" />{{
+                  new Date(t.alarm?.fireAt || t.remindAt!).toLocaleString(
+                    "zh-CN",
+                    {
+                      month: "2-digit",
+                      day: "2-digit",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    },
+                  )
+                }}</small
+              >
+              <small
+                v-if="t.status === 'completed' && t.completedAt"
+                class="task-time"
+                :title="
+                  new Date(t.createdAt).toLocaleString() +
+                  ' ~ ' +
+                  new Date(t.completedAt).toLocaleString()
+                "
+                >{{ completedRange(t) }}</small
+              >
+              <small
+                v-else-if="t.extendedUntil && !t.followParent"
+                class="task-extension"
+                :title="
+                  '原计划至 ' +
+                  localMinute(t.plannedEnd || t.extendedUntil).replace('T', ' ')
+                "
+              >
+                <CalendarDays :size="11" />已延期至
+                {{
+                  localMinute(t.extendedUntil).slice(5, 10).replace("-", "/")
+                }}
+              </small>
+            </div>
             <div
               v-if="
                 t.tagIds?.length &&
@@ -722,10 +885,11 @@ async function dropNode(e: DragEvent, t: Task) {
             :task="t"
             @close="tagging = null"
           />
-          <span
+          <button
             v-if="t.progress"
+            @click.stop="inspectSteps(t)"
             class="task-progress"
-            :title="progressHint(t)"
+            :title="progressHint(t) + '，查看全部步骤'"
             :aria-label="progressHint(t)"
           >
             <span class="progress-count"
@@ -744,7 +908,7 @@ async function dropNode(e: DragEvent, t: Task) {
               aria-hidden="true"
               >{{ t.progress.hidden }} 项跨日</span
             >
-          </span>
+          </button>
           <div
             class="task-actions"
             :class="{ 'confirming-delete': deletePending === t.id }"
@@ -782,12 +946,12 @@ async function dropNode(e: DragEvent, t: Task) {
               <ArrowDown :size="14" />
             </button>
             <button
-              v-if="!t.parentId"
+              v-if="!t.parentId || !t.followParent"
               class="icon-button reminder-trigger action-reminder"
               :data-reminder-trigger="t.id"
               aria-label="设置提醒"
               title="设置提醒"
-              @click.stop="reminding = !reminding"
+              @click.stop="reminding = reminding?.id === t.id ? null : t"
             >
               <Bell :size="14" />
             </button>
@@ -838,12 +1002,6 @@ async function dropNode(e: DragEvent, t: Task) {
             @done="sibling = undefined"
           />
         </div>
-        <TaskEditor
-          v-if="editing === t.id"
-          :key="t.id"
-          :task="t"
-          @close="emit('edit', null)"
-        />
         <div
           v-if="adding && childDraft?.afterId === t.id"
           class="draft-task-row sibling-task-row"
@@ -860,8 +1018,53 @@ async function dropNode(e: DragEvent, t: Task) {
   </section>
   <ReminderPopover
     v-if="reminding"
-    :task="s.taskMap.get(root.id) || root"
-    @close="reminding = false"
+    :task="s.taskMap.get(reminding.id) || reminding"
+    @close="reminding = null"
   />
   <TaskPlacement v-if="placement" :task="placement" @close="placement = null" />
 </template>
+
+<style scoped>
+.task-metadata {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1px 8px;
+  min-width: 0;
+}
+.task-metadata:empty {
+  display: none;
+}
+.task-metadata .delete-impact {
+  flex-basis: 100%;
+}
+.context-strip,
+.context-strip span,
+.context-open {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.context-strip {
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.context-open {
+  min-height: 16px;
+  min-width: 14px;
+  justify-content: center;
+  border-radius: 3px;
+}
+.context-open:is(:hover, :focus-visible) {
+  background: var(--secondary);
+  color: var(--text);
+}
+.context-strip svg {
+  flex-shrink: 0;
+}
+</style>

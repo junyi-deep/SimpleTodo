@@ -63,7 +63,8 @@ function caret(field: Field) {
 function draw(now: number) {
   const ctx = canvas?.getContext("2d");
   if (!ctx || !canvas) return;
-  if (!motionAllowed()) particles.length = 0;
+  if (document.documentElement.dataset.stars === "false" || !motionAllowed())
+    particles.length = 0;
   ctx.clearRect(0, 0, innerWidth, innerHeight);
   for (let i = particles.length - 1; i >= 0; i--) {
     const p = particles[i],
@@ -95,7 +96,13 @@ function draw(now: number) {
   }
 }
 function burst(field: Field) {
-  if (!motionAllowed() || !field.value || document.hidden) return;
+  if (
+    document.documentElement.dataset.stars === "false" ||
+    !motionAllowed() ||
+    !field.value ||
+    document.hidden
+  )
+    return;
   if (!canvas) {
     canvas = document.createElement("canvas");
     canvas.className = "typing-stars";

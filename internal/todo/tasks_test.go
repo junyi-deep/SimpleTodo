@@ -326,9 +326,11 @@ func TestBackupRestoreAndIndexes(t *testing.T) {
 	if err = checkBackup(filepath.Join(e.Dir, "backups", b.Name)); err != nil {
 		t.Fatal(err)
 	}
-	var indexes int
-	if err = e.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL").Scan(&indexes); err != nil || indexes != 18 {
-		t.Fatal(indexes, err)
+	for _, name := range []string{"idx_tasks_logical", "idx_tasks_times", "idx_tasks_series_day", "idx_tasks_children_order", "idx_tasks_root_pending", "idx_tasks_root_schedule", "ux_tasks_root_node", "ux_tasks_series_occurrence", "idx_tasks_rule", "ux_repeat_rules_series_from", "ix_focus_recent", "idx_focus_task", "ux_focus_one_active", "idx_countdowns_enabled_target", "idx_notification_state_fire", "ux_notification_source_cycle", "idx_notes_updated", "idx_local_calendar_range", "idx_command_receipts_created", "idx_task_files_digest"} {
+		var n int
+		if err = e.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='index' AND name=?", name).Scan(&n); err != nil || n != 1 {
+			t.Fatal("missing index", name, err)
+		}
 	}
 }
 func TestCancelledRunExits(t *testing.T) {

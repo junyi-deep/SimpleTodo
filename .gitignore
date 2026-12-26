@@ -29,3 +29,5 @@ frontend/playwright-report/
 *.p12
 *.pfx
 .impeccable/config.local.json
+
+frontend/site-test-results/

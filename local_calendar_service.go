@@ -51,7 +51,7 @@ func (s *TodoService) SyncLocalCalendar(from, to string) (todo.LocalCalendarStat
 	if err != nil || len(state.Sources) == 0 {
 		return state, err
 	}
-	return s.readLocalCalendar(state.Sources, a, b)
+	return s.readLocalCalendar(state.Sources, a, b, "")
 }
 func (s *TodoService) ConfigureLocalCalendar(ids []string, from, to string) (todo.LocalCalendarState, error) {
 	if s.core() == nil {
@@ -70,26 +70,76 @@ func (s *TodoService) ConfigureLocalCalendar(ids []string, from, to string) (tod
 		}
 		return s.core().LocalCalendarState(a, b)
 	}
-	return s.readLocalCalendar(ids, a, b)
+	return s.readLocalCalendar(ids, a, b, "")
 }
-func (s *TodoService) readLocalCalendar(ids []string, a, b int64) (todo.LocalCalendarState, error) {
+func (s *TodoService) RetryCalendar(id, from, to string) (todo.LocalCalendarState, error) {
+	if s.core() == nil {
+		return todo.LocalCalendarState{}, fmt.Errorf("RECOVERY_REQUIRED: 请先恢复数据库")
+	}
+	s.calendarMu.Lock()
+	defer s.calendarMu.Unlock()
+	a, b, err := calendarInterval(from, to, mustLocation(s.core().Timezone()))
+	if err != nil {
+		return todo.LocalCalendarState{}, err
+	}
+	state, err := s.core().LocalCalendarState(a, b)
+	if err != nil {
+		return state, err
+	}
+	for _, src := range state.Sources {
+		if src == id {
+			return s.readLocalCalendar(state.Sources, a, b, id)
+		}
+	}
+	return state, fmt.Errorf("该来源已经停用")
+}
+
+func (s *TodoService) readLocalCalendar(ids []string, a, b int64, only string) (todo.LocalCalendarState, error) {
 	if len(ids) > 50 {
 		return todo.LocalCalendarState{}, fmt.Errorf("一次最多选择 50 个日历")
 	}
-	r, err := localcalendar.Read(ids, a, b, false)
+	read := ids
+	if only != "" {
+		read = []string{only}
+	}
+	// Include a day either side, for all-day events, cross-midnight journeys and buffers.
+	from, until := a-86400000, b+86400000
+	r, err := localcalendar.Read(read, from, until, false)
+	failures := map[string]string{}
 	if err != nil {
-		return todo.LocalCalendarState{}, err
+		r = localcalendar.Result{}
+		if len(read) == 1 {
+			failures[read[0]] = err.Error()
+		} else {
+			// A broken Outlook folder must not prevent other sources refreshing.
+			// Check permission once first, before falling back to individual reads.
+			if _, probe := localcalendar.Read(nil, 0, 0, false); probe != nil {
+				for _, id := range read {
+					failures[id] = probe.Error()
+				}
+			} else {
+				for _, id := range read {
+					partial, er := localcalendar.Read([]string{id}, from, until, false)
+					if er != nil {
+						failures[id] = er.Error()
+						continue
+					}
+					r.Calendars = append(r.Calendars, partial.Calendars...)
+					r.Events = append(r.Events, partial.Events...)
+				}
+			}
+		}
 	}
 	known := map[string]bool{}
 	for _, c := range r.Calendars {
 		known[c.ID] = true
 	}
-	for _, id := range ids {
-		if !known[id] {
-			return todo.LocalCalendarState{}, fmt.Errorf("原日历已不可用，请在设置中重新选择本机日历")
+	for _, id := range read {
+		if !known[id] && failures[id] == "" {
+			failures[id] = "原日历已不可用，请检查账户或权限后重试"
 		}
 	}
-	if err = s.core().SaveLocalCalendar(ids, r.Events); err != nil {
+	if err = s.core().CacheCalendars(ids, r, failures, from, until, only); err != nil {
 		return todo.LocalCalendarState{}, err
 	}
 	return s.core().LocalCalendarState(a, b)

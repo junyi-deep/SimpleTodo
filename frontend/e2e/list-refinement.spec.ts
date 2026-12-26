@@ -107,6 +107,13 @@ test("计划日期为模态框，不挤动列表，Esc 返回任务", async ({
       page.locator(".task-list").evaluate((el) => el.getAnimations().length),
     )
     .toBe(0);
+  // Wait for the row and its animated ancestors before comparing layout.
+  await r.evaluate(async (el) => {
+    const animations: Animation[] = [];
+    for (let node: Element | null = el; node; node = node.parentElement)
+      animations.push(...node.getAnimations());
+    await Promise.allSettled(animations.map((a) => a.finished));
+  });
   const before = (await r.boundingBox())!;
   await r.hover();
   await r.getByRole("button", { name: "调整任务时间", exact: true }).click();

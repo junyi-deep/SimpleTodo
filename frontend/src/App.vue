@@ -1,7 +1,19 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted, nextTick } from "vue";
+import {
+  defineAsyncComponent,
+  ref,
+  computed,
+  watch,
+  onMounted,
+  onUnmounted,
+  nextTick,
+} from "vue";
 import {
   CalendarDays,
+  Command,
+  Inbox,
+  Layers,
+  ArrowLeft,
   NotebookPen,
   ListTodo,
   Timer,
@@ -30,6 +42,7 @@ import {
   Repeat2,
   RotateCcw,
 } from "lucide-vue-next";
+import { focusTask as startTaskFocus } from "./composables/timeTools";
 import { useTodo } from "./stores/todo";
 import { api, listen, confirmAction, previewMode } from "./api";
 import {
@@ -48,20 +61,62 @@ import MotionPresence from "./components/MotionPresence.vue";
 import ConfirmDialog from "./components/ConfirmDialog.vue";
 import { confirmation } from "./composables/confirmation";
 import { setMotionEnabled, installControlMotion } from "./composables/motion";
+import DailyPlanner from "./components/DailyPlanner.vue";
 import DayTimeline from "./components/DayTimeline.vue";
 import TaskList from "./components/TaskList.vue";
 import TaskEditor from "./components/TaskEditor.vue";
-import RepeatTaskComposer from "./components/RepeatTaskComposer.vue";
+const RepeatTaskComposer = defineAsyncComponent(
+  () => import("./components/RepeatTaskComposer.vue"),
+);
 import CalendarTaskScroll from "./components/CalendarTaskScroll.vue";
+import CalendarTools from "./components/CalendarTools.vue";
+import CalendarSlots from "./components/CalendarSlots.vue";
+import CalendarHours from "./components/CalendarHours.vue";
+const CalendarPlanEditor = defineAsyncComponent(
+  () => import("./components/CalendarPlanEditor.vue"),
+);
+import CountdownMarkers from "./components/CountdownMarkers.vue";
+import { useCalendar } from "./composables/useCalendar";
+import { eventClock, type CalendarState } from "./composables/calendar";
+import "./styles/calendar.css";
 import { startTaskDrag, cancelTaskDrag } from "./composables/taskDrag";
 import CustomSelect from "./components/CustomSelect.vue";
-import FocusPanel from "./components/FocusPanel.vue";
-import SettingsDialog from "./components/SettingsDialog.vue";
+const FocusPanel = defineAsyncComponent(
+  () => import("./components/FocusPanel.vue"),
+);
+const NoticeCenter = defineAsyncComponent(
+  () => import("./components/NoticeCenter.vue"),
+);
+const QuickEntry = defineAsyncComponent(
+  () => import("./components/QuickEntry.vue"),
+);
+import { useQuickEntry } from "./composables/quickEntry";
+const { quickEntry, finishQuick, listenQuick } = useQuickEntry();
+import { openTimeItem } from "./composables/timeTools";
+import type { Notice } from "./api/types";
+const incomingNotice = ref<Notice>();
+const SettingsDialog = defineAsyncComponent(
+  () => import("./components/SettingsDialog.vue"),
+);
 import LocalEventDetails from "./components/LocalEventDetails.vue";
-import GanttView from "./components/GanttView.vue";
-import ReviewPanel from "./components/ReviewPanel.vue";
+const GanttView = defineAsyncComponent(
+  () => import("./components/GanttView.vue"),
+);
+const ReviewPanel = defineAsyncComponent(
+  () => import("./components/ReviewPanel.vue"),
+);
+const TaskFinder = defineAsyncComponent(
+  () => import("./components/TaskFinder.vue"),
+);
+const BatchTools = defineAsyncComponent(
+  () => import("./components/BatchTools.vue"),
+);
+import SavedFilters from "./components/SavedFilters.vue";
+import { useCommands } from "./composables/commands";
 import UpdatePrompt from "./components/UpdatePrompt.vue";
-import TransferDialog from "./components/TransferDialog.vue";
+const TransferDialog = defineAsyncComponent(
+  () => import("./components/TransferDialog.vue"),
+);
 const s = useTodo(),
   panel = ref("tasks"),
   listView = ref("day"),
@@ -92,9 +147,43 @@ const s = useTodo(),
   calendarMenu = ref<{ x: number; y: number } | null>(null),
   pastedText = ref(""),
   pastedPreview = ref<Preview | null>(null);
+const {
+  mode: finderMode,
+  open: openFinder,
+  jump: jumpFinder,
+  subject,
+  previous,
+  backLabel,
+  back,
+  action: commandAction,
+  key: commandKey,
+  returning,
+} = useCommands({
+  dismiss: () => {
+    menu.value = false;
+    filters.value = false;
+    depthMenu.value = false;
+    editor.value = null;
+  },
+  locate: (id) => locateNotice(id, "task"),
+  edit: chooseEditor,
+  today,
+  navigate,
+  settings: () => openSettings("general"),
+});
+const splitText = ref("");
+watch(editor, (value) => {
+  if (!value) splitText.value = "";
+});
+function splitRequested(e: Event) {
+  const { task, text } = (e as CustomEvent<{ task: Task; text: string }>)
+    .detail;
+  splitText.value = text;
+  editor.value = task;
+}
 const updateInfo = ref<{ version: string; releaseURL: string } | null>(null);
 const stopListeners: (() => void)[] = [];
-const localCalendar = ref<LocalCalendarState>({
+const localCalendar = ref<CalendarState>({
     sources: [],
     lastSync: 0,
     events: [],
@@ -105,24 +194,7 @@ const localCalendar = ref<LocalCalendarState>({
 let calendarReadRevision = 0,
   lastCalendarAttempt = 0;
 function localEvents(day: string) {
-  const start = new Date(day + "T00:00:00").getTime(),
-    end = new Date(shiftDay(day, 1) + "T00:00:00").getTime();
-  return localCalendar.value.events.filter(
-    (e) => e.start < end && e.end > start,
-  );
-}
-function eventTime(e: LocalCalendarEvent) {
-  return e.allDay
-    ? "全天"
-    : new Date(e.start).toLocaleTimeString("zh-CN", {
-        hour: "2-digit",
-        minute: "2-digit",
-      }) +
-        "–" +
-        new Date(e.end).toLocaleTimeString("zh-CN", {
-          hour: "2-digit",
-          minute: "2-digit",
-        });
+  return calendar.events.value.get(day) || [];
 }
 async function refreshLocalCalendar() {
   if (panel.value !== "calendar") return;
@@ -161,6 +233,7 @@ function calendarChanged() {
   void refreshLocalCalendar();
 }
 let poll: ReturnType<typeof setInterval>,
+  midnight: ReturnType<typeof setTimeout>,
   previousToday = s.date;
 const dateLabel = computed(() =>
   parseDay(s.date).toLocaleDateString("zh-CN", {
@@ -169,20 +242,35 @@ const dateLabel = computed(() =>
     weekday: "long",
   }),
 );
-const monthDays = computed(() => {
-  const first = month.value + "-01",
-    n = (parseDay(first).getDay() + 6) % 7;
-  return Array.from({ length: 42 }, (_, i) => shiftDay(first, i - n));
-});
-const calendarDays = computed(() =>
-  calendarMode.value === "month"
-    ? monthDays.value
-    : Array.from({ length: 7 }, (_, i) =>
-        shiftDay(
-          activeDay.value,
-          i - ((parseDay(activeDay.value).getDay() + 6) % 7),
-        ),
-      ),
+const calendar = useCalendar(
+  panel,
+  calendarMode,
+  month,
+  activeDay,
+  drawer,
+  editor,
+  localCalendar,
+  localCalendarBusy,
+  loadCalendar,
+  pickDay,
+  refreshLocalCalendar,
+);
+const {
+  days: calendarDays,
+  weekdays,
+  text: calendarText,
+  tag: calendarTag,
+  hidden: hiddenSources,
+  continuous,
+  extras,
+  plan: movePlan,
+  slotTask,
+  slotMinute,
+} = calendar;
+const calendarRoots = computed(() =>
+  roots.value.filter(
+    (t) => !calendar.rootMatches.value || calendar.rootMatches.value.has(t.id),
+  ),
 );
 const year = computed(() => month.value.slice(0, 4)),
   monthNumber = computed(() => month.value.slice(5));
@@ -198,37 +286,40 @@ watch(
     s.selected = [];
   },
 );
-const matches = computed(() => {
-  if (!keyword.value && !s.filterTags.length) return undefined;
-  const result = new Set<string>();
-  const tags = new Set(
-    s.tags
-      .filter((tag) => tag.name.toLowerCase().includes(keyword.value))
-      .map((tag) => tag.id),
-  );
-  for (const task of s.snapshot.tasks) {
-    if (s.hideCompleted && task.status === "completed") continue;
-    if (
-      s.filterTags.length &&
-      !task.tagIds?.some((id) => s.filterTags.includes(id))
-    )
-      continue;
-    if (
-      keyword.value &&
-      ![task.title, task.description].some((text) =>
-        text?.toLowerCase().includes(keyword.value),
-      ) &&
-      !task.tagIds?.some((id) => tags.has(id))
-    )
-      continue;
-    let node: Task | undefined = task;
-    while (node && !result.has(node.id)) {
-      result.add(node.id);
-      node = node.parentId ? s.taskMap.get(node.parentId) : undefined;
-    }
-  }
-  return result;
+watch(keyword, (value) => {
+  s.showAll = false;
+  s.searchText = value;
 });
+const matches = computed(() => {
+  if (
+    panel.value !== "tasks" ||
+    s.showAll ||
+    !(
+      keyword.value ||
+      s.filterTags.length ||
+      s.excludeTags.length ||
+      s.tagMode === "none" ||
+      s.waitingFilter === "waiting"
+    )
+  )
+    return undefined;
+  return new Set(s.snapshot.matches || []);
+});
+function toggleExcluded(id: string) {
+  if (s.excludeTags.includes(id)) {
+    s.excludeTags = s.excludeTags.filter((k) => k !== id);
+    return;
+  }
+  if (s.filterTags.includes(id))
+    void s.setTagFilters(s.filterTags.filter((k) => k !== id));
+  s.excludeTags = [...s.excludeTags, id];
+}
+const listCounts = computed(() => s.snapshot.counts);
+const total = computed(() => listCounts.value.total ?? roots.value.length);
+const temporarilyShowAll = () => {
+  s.showAll = !s.showAll;
+  filters.value = false;
+};
 const roots = computed(() =>
   s.roots.filter(
     (t) =>
@@ -237,23 +328,21 @@ const roots = computed(() =>
   ),
 );
 const completed = computed(
-  () => roots.value.filter((t) => t.status === "completed").length,
+  () =>
+    listCounts.value.done ??
+    roots.value.filter((t) => t.status === "completed").length,
 );
 const calendarTasks = (day: string) =>
-  s.snapshot.tasks.filter(
-    (t) =>
-      (!t.parentId || s.boot?.settings.calendarShowChildren === "true") &&
-      (t.date || s.taskMap.get(t.rootId)?.date) === day &&
-      t.status !== "skipped" &&
-      (s.boot?.settings.calendarShowCompleted === "true" ||
-        t.status !== "completed"),
-  );
+  calendar.bars.value.get(day) || calendar.tasks.value.get(day) || [];
 const isRange = (day: string) => selectedDays.value.includes(day);
 function fillRange() {
   const [a, b] = [rangeAnchor.value, rangeEnd.value].sort();
   if (!a || !b) return;
   const days: string[] = [];
-  for (let d = a; d <= b && days.length < 366; d = shiftDay(d, 1)) days.push(d);
+  const workweek = s.boot?.settings.weekMode === "workweek";
+  for (let d = a; d <= b && days.length < 366; d = shiftDay(d, 1)) {
+    if (!workweek || ![0, 6].includes(parseDay(d).getDay())) days.push(d);
+  }
   selectedDays.value = days;
 }
 async function calendarContext(day: string, event: MouseEvent) {
@@ -295,12 +384,19 @@ function applyTheme() {
 }
 watch(() => s.boot?.settings.theme, applyTheme, { immediate: true });
 watch(
-  () => s.boot?.settings.animation,
-  (v) => {
-    document.documentElement.classList.toggle("no-motion", v === "false");
-    setMotionEnabled(v !== "false");
+  () => s.boot?.settings,
+  (settings) => {
+    const el = document.documentElement;
+    const level =
+      settings?.animation === "false" ? "off" : settings?.motionLevel || "full";
+    el.classList.toggle("no-motion", level === "off");
+    el.dataset.motion = level;
+    el.dataset.stars = settings?.typingStars || "true";
+    el.dataset.density = settings?.density || "compact";
+    el.dataset.typeSize = settings?.typeSize || "normal";
+    setMotionEnabled(level !== "off");
   },
-  { immediate: true },
+  { immediate: true, deep: true },
 );
 let pendingDay = "";
 function followNewDay() {
@@ -353,6 +449,70 @@ async function loadCalendar() {
   s.end = clamp(calendarDays.value.at(-1)!);
   await s.load();
   void refreshLocalCalendar();
+}
+async function locateNotice(id: string, type: string, edit = false) {
+  try {
+    if (type !== "task") {
+      notices.value = false;
+      await openTimeItem(
+        type === "countdown" ? "countdown" : "focus",
+        type === "countdown" ? id : "",
+      );
+      return;
+    }
+    if (!previewMode && s.key !== "main") {
+      await api("LocateTask", id);
+      notices.value = false;
+      return;
+    }
+    const root = await api<Task>("FindTask", id);
+    const tree = await api<Task[]>("ReadTree", root.id);
+    const task = tree.find((t) => t.id === id);
+    if (!task) throw Error("任务不存在");
+    if (!(await navigate("tasks"))) return;
+    notices.value = false;
+    listView.value = root.date ? "day" : "inbox";
+    s.view = listView.value;
+    activeDay.value = root.date || s.boot?.today || s.date;
+    s.date = activeDay.value;
+    search.value = "";
+    s.searchText = "";
+    await nextTick();
+    await s.load();
+    if (!s.taskMap.has(id) && s.snapshot.truncated) {
+      s.limit = 10000;
+      await s.load();
+    }
+    if (!s.taskMap.has(id)) {
+      s.showAll = true;
+      await nextTick();
+      await s.load();
+    }
+    const patch: Record<string, boolean> = {};
+    let parent = task.parentId;
+    while (parent) {
+      patch[parent] = true;
+      parent = tree.find((t) => t.id === parent)?.parentId || null;
+    }
+    if (Object.keys(patch).length) await s.saveExpansion(patch);
+    s.activeTask = id;
+    await nextTick();
+    const node = document.querySelector<HTMLElement>(
+      '[data-node="' + CSS.escape(id) + '"]',
+    );
+    const bell =
+      edit && node?.querySelector<HTMLButtonElement>("[data-reminder-trigger]");
+    if (bell && !bell.disabled) {
+      node?.scrollIntoView({ block: "center", behavior: "instant" });
+      bell.click();
+    } else if (edit || !node) await chooseEditor(s.taskMap.get(id) || task);
+    else {
+      node.scrollIntoView({ block: "center" });
+      node.focus();
+    }
+  } catch (e) {
+    s.inform(String(e));
+  }
 }
 async function chooseEditor(task: Task | null) {
   if (task?.id === editor.value?.id) return;
@@ -461,6 +621,10 @@ async function navigate(next: string) {
 }
 async function toggleList() {
   if (!(await canLeaveEditor())) return;
+  s.sortMode = "manual";
+  s.waitingFilter = "";
+  s.scheduleFilter = "";
+  s.showAll = false;
   listView.value = listView.value === "day" ? "inbox" : "day";
   await s.run(() => api("SetView", listView.value));
   s.view = listView.value;
@@ -477,7 +641,7 @@ async function step(n: number) {
     activeDay.value = s.date;
     return;
   }
-  if (calendarMode.value === "week") {
+  if (["week", "hours"].includes(calendarMode.value)) {
     activeDay.value = clamp(shiftDay(activeDay.value, n * 7));
     month.value = activeDay.value.slice(0, 7);
   } else {
@@ -507,6 +671,8 @@ async function dragCalendarStep(event: Event) {
 }
 async function today() {
   if (!(await canLeaveEditor())) return;
+  if (panel.value === "calendar" && calendarMode.value === "gantt")
+    document.dispatchEvent(new Event("todo:gantt-today"));
   editor.value = null;
   activeDay.value = s.boot?.today || dayString(new Date());
   month.value = activeDay.value.slice(0, 7);
@@ -552,7 +718,7 @@ async function pickDay(day: string, e?: MouseEvent) {
   selectRange();
 }
 function calendarNativeDrag(event: DragEvent, task: Task) {
-  if (task.parentId || task.status !== "pending" || s.saving) {
+  if (task.followParent || task.status !== "pending" || s.saving) {
     event.preventDefault();
     return;
   }
@@ -561,11 +727,23 @@ function calendarNativeDrag(event: DragEvent, task: Task) {
 }
 async function openCalendarTask(task: Task) {
   if (!(await canLeaveEditor())) return;
-  const tree = await api<Task[]>("ReadTree", task.rootId);
-  s.snapshot.tasks = [
-    ...s.snapshot.tasks.filter((t) => t.rootId !== task.rootId),
-    ...tree,
-  ];
+  let tree: Task[];
+  try {
+    tree = await api<Task[]>("ReadTree", task.rootId);
+  } catch (e) {
+    s.error = String(e);
+    return;
+  }
+  const latest = tree.find((t) => t.id === task.id);
+  if (!latest) {
+    s.inform("任务已变化，请刷新后重试");
+    return;
+  }
+  if (!s.taskMap.has(task.id))
+    s.snapshot.tasks = [
+      ...s.snapshot.tasks.filter((t) => t.rootId !== task.rootId),
+      ...tree,
+    ];
   activeDay.value =
     task.date ||
     tree.find((t) => t.id === task.rootId)?.date ||
@@ -577,7 +755,7 @@ async function openCalendarTask(task: Task) {
   repeatDays.value = null;
   selectRange();
   s.activeTask = task.id;
-  editor.value = task;
+  editor.value = latest;
 }
 function selectRange() {
   s.selected = s.snapshot.tasks
@@ -618,7 +796,7 @@ async function outside(e: PointerEvent) {
   if (
     drawer.value &&
     !el.closest(
-      ".day-drawer,.calendar-day,.select-options,.reminder-popover,.tag-popover,.node-menu,.app-header,.calendar-repeat-menu",
+      ".day-drawer,.calendar-day,.hour-grid,dialog,.select-options,.reminder-popover,.tag-popover,.node-menu,.app-header,.calendar-repeat-menu",
     )
   ) {
     if (!(await canLeaveEditor())) return;
@@ -629,6 +807,7 @@ async function outside(e: PointerEvent) {
   }
 }
 async function dropDate(e: DragEvent, date: string | null) {
+  if (panel.value === "calendar" && date) return calendar.drop(e, date);
   const id = e.dataTransfer?.getData("text/plain") || "";
   if (!id) return;
   const t = s.taskMap.get(id) || (await s.run(() => api<Task>("FindTask", id)));
@@ -749,6 +928,19 @@ async function keyboard(e: KeyboardEvent) {
       'input,textarea,[contenteditable="true"],[role="combobox"]',
     ),
     mod = e.metaKey || e.ctrlKey;
+  if (commandKey(e, editing)) return;
+  if (
+    mod &&
+    e.shiftKey &&
+    e.key.toLowerCase() === "f" &&
+    !document.querySelector("dialog[open]")
+  ) {
+    e.preventDefault();
+    const task = s.taskMap.get(s.activeTask);
+    if (task && (await canLeaveEditor())) await startTaskFocus(task);
+    else if (!task) s.inform("请先选择一项待办");
+    return;
+  }
   if (mod && e.key.toLowerCase() === "n") {
     if (!previewMode && s.key !== "main") {
       e.preventDefault();
@@ -805,6 +997,8 @@ async function keyboard(e: KeyboardEvent) {
     } else if (batch.value) {
       batch.value = false;
       s.selected = [];
+    } else if (editor.value) {
+      if (await canLeaveEditor()) editor.value = null;
     } else if (drawer.value) {
       await closeDrawer();
     } else {
@@ -815,6 +1009,10 @@ async function keyboard(e: KeyboardEvent) {
   }
 }
 onMounted(async () => {
+  document.addEventListener("todo:split-task", splitRequested);
+  stopListeners.push(() =>
+    document.removeEventListener("todo:split-task", splitRequested),
+  );
   stopListeners.push(installControlMotion());
   if (["calendar", "focus", "review"].includes(s.key)) panel.value = s.key;
   if (s.key === "settings") {
@@ -848,14 +1046,7 @@ onMounted(async () => {
   } catch (e) {
     s.error = String(e);
   }
-  stopListeners.push(
-    await listen("todo:quick-entry", async () => {
-      if (s.key === "main") {
-        await navigate("tasks");
-        document.dispatchEvent(new Event("todo:new-task"));
-      }
-    }),
-  );
+  stopListeners.push(await listenQuick());
   stopListeners.push(
     await listen("todo:navigate", async (value) => {
       if (value === "calendar" || value === "overview")
@@ -893,42 +1084,74 @@ onMounted(async () => {
   stopListeners.push(
     await listen("todo:notification", async (data) => {
       if (s.key !== "main") return;
-      if (data?.sourceType !== "task" || !data.sourceId) {
-        await navigate("focus");
+      if (!data?.sourceId || data?.sourceType === "test") {
+        incomingNotice.value = undefined;
+        notices.value = true;
         return;
       }
-      try {
-        const root = await api<Task>("FindTask", data.sourceId);
-        if (!(await navigate("tasks"))) return;
-
-        listView.value = root.date ? "day" : "inbox";
-        await s.run(() => api("SetView", listView.value));
-        s.view = listView.value;
-        activeDay.value = root.date || s.boot?.today || s.date;
-        s.date = activeDay.value;
-        await s.load();
-        await nextTick();
-        document
-          .querySelector<HTMLElement>(`[data-node="${root.id}"]`)
-          ?.focus();
-      } catch (e) {
-        s.inform("提醒对应的任务可能已被删除");
+      await locateNotice(data.sourceId, data.sourceType, false);
+      if (data.sourceType === "task" && data.noticeId) {
+        const n = await api<Notice | null>("NoticeInfo", data.noticeId);
+        if (n) {
+          incomingNotice.value = n;
+          notices.value = true;
+        }
       }
     }),
   );
-  poll = setInterval(async () => {
-    if (!previewMode && !(await api<boolean>("WindowVisible", s.key))) return;
-    followNewDay();
-    void s.metadata().catch(() => {});
-    if (
-      panel.value === "calendar" &&
-      localCalendar.value.sources.length &&
-      !localCalendarBusy.value &&
-      Date.now() - lastCalendarAttempt > 300000
-    )
-      void refreshLocalCalendar();
-    void s.load();
-  }, 5000);
+  // Desktop mutations already emit todo:changed. Reconcile after sleep and
+  // midnight, and leave an infrequent fallback for dropped WebView events.
+  function rescheduleMidnight() {
+    clearTimeout(midnight);
+    const now = new Date();
+    midnight = setTimeout(
+      () => {
+        void resume();
+        rescheduleMidnight();
+      },
+      Math.max(
+        500,
+        new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate() + 1,
+        ).getTime() -
+          now.getTime() +
+          150,
+      ),
+    );
+  }
+  let refreshing = false;
+  async function resume() {
+    if (refreshing || document.hidden || s.maintenance || s.saving) return;
+    refreshing = true;
+    try {
+      if (!previewMode && !(await api<boolean>("WindowVisible", s.key))) return;
+      await Promise.all([s.metadata(), s.refreshExpansion()]);
+      followNewDay();
+      if (
+        panel.value === "calendar" &&
+        localCalendar.value.sources.length &&
+        !localCalendarBusy.value &&
+        Date.now() - lastCalendarAttempt > 300000
+      )
+        void refreshLocalCalendar();
+      await s.load();
+    } catch (e) {
+      s.error = String(e);
+    } finally {
+      refreshing = false;
+    }
+  }
+  rescheduleMidnight();
+  poll = setInterval(resume, previewMode ? 30000 : 60000);
+  window.addEventListener("focus", resume);
+  document.addEventListener("visibilitychange", resume);
+  stopListeners.push(() => {
+    clearTimeout(midnight);
+    window.removeEventListener("focus", resume);
+    document.removeEventListener("visibilitychange", resume);
+  });
   document.addEventListener("keydown", keyboard);
   document.addEventListener("pointerdown", outside);
   document.addEventListener("pointerup", rangeStop);
@@ -957,6 +1180,26 @@ onUnmounted(() => {
 });
 </script>
 <template>
+  <QuickEntry v-if="quickEntry" :payload="quickEntry" @done="finishQuick" />
+  <TaskFinder
+    v-if="finderMode"
+    :key="finderMode"
+    :mode="finderMode"
+    :task="subject"
+    :query="returning ? previous?.query : undefined"
+    :position="returning ? previous?.position : undefined"
+    :limit="returning ? previous?.limit : undefined"
+    @close="finderMode = ''"
+    @jump="jumpFinder"
+    @action="commandAction"
+  />
+  <TaskEditor
+    v-if="editor && panel !== 'calendar'"
+    :key="editor.id"
+    :task="editor"
+    :pasted-lines="splitText"
+    @close="editor = null"
+  />
   <UpdatePrompt
     v-if="updateInfo"
     :info="updateInfo"
@@ -1037,6 +1280,31 @@ onUnmounted(() => {
           </button>
           <MotionPresence
             ><div v-if="menu" class="menu">
+              <button @click="openFinder('commands')">
+                <Command :size="14" />命令面板<kbd>{{
+                  s.boot?.capabilities.platform === "darwin" ? "⌘ K" : "Ctrl K"
+                }}</kbd>
+              </button>
+              <button
+                :aria-keyshortcuts="
+                  s.boot?.capabilities.platform === 'darwin'
+                    ? 'Meta+Shift+P'
+                    : 'Control+Shift+P'
+                "
+                @click="openFinder('search')"
+              >
+                <Search :size="14" />全局搜索
+              </button>
+              <button @click="openFinder('triage')">
+                <Inbox :size="14" />整理收集箱
+              </button>
+              <button @click="openFinder('tree')">
+                <Layers :size="14" />任务模板
+              </button>
+              <button @click="openFinder('trash')">
+                <RotateCcw :size="14" />最近删除
+              </button>
+              <hr />
               <button @click="openSettings('general')">
                 <Settings :size="14" />设置</button
               ><button @click="openTransfer('import')">
@@ -1045,6 +1313,7 @@ onUnmounted(() => {
                 <Download :size="14" />导出待办</button
               ><button
                 @click="
+                  incomingNotice = undefined;
                   notices = !notices;
                   menu = false;
                 "
@@ -1124,6 +1393,7 @@ onUnmounted(() => {
         <div class="list-heading">
           <button
             class="view-switch"
+            :data-tip="listView === 'day' ? '切换到收集箱' : '切换到日计划'"
             @click="toggleList"
             @dragover.prevent
             @drop="dropDate($event, null)"
@@ -1133,7 +1403,16 @@ onUnmounted(() => {
           ><span class="muted small">{{
             listView === "day" ? dateLabel : "全部任务"
           }}</span
-          ><span class="grow" /><button
+          ><span class="grow" />
+          <button
+            v-if="s.snapshot.followUps?.length"
+            class="due-follow-ups"
+            aria-label="查看到期的跟进任务"
+            @click="openFinder('followups')"
+          >
+            <Bell :size="12" />跟进 {{ s.snapshot.followUps.length }}
+          </button>
+          <DailyPlanner v-if="listView === 'day'" /><button
             class="icon-button"
             aria-label="打开设置"
             title="设置"
@@ -1174,12 +1453,38 @@ onUnmounted(() => {
             </option></CustomSelect
           >
         </div>
+        <button
+          v-if="calendarText || calendarTag"
+          class="calendar-chip"
+          aria-label="清空日历筛选"
+          @click="calendarText = calendarTag = ''"
+        >
+          已筛选 {{ calendar.all.value.length }} <X :size="12" />
+        </button>
         <span class="grow calendar-selection-hint">{{
           selectedDays.length > 1
             ? `已选 ${selectedDays.length} 天 · 右键创建范围任务`
-            : "拖选或 ⌘/Ctrl 点选日期"
-        }}</span
-        ><button
+            : calendarMode === "month"
+              ? "拖选或 ⌘/Ctrl 点选日期"
+              : ""
+        }}</span>
+        <CalendarTools
+          :state="localCalendar"
+          v-model:hidden="hiddenSources"
+          v-model:text="calendarText"
+          v-model:tag="calendarTag"
+          :results="calendar.all.value"
+          :day="activeDay"
+          v-model:continuous="continuous"
+          :changes="extras.changes"
+          :gantt="calendarMode === 'gantt'"
+          :busy="localCalendarBusy"
+          @jump="calendar.jump"
+          @schedule="calendar.schedule"
+          @retry="calendar.retry"
+          @refreshed="loadCalendar"
+        />
+        <button
           v-if="localCalendar.sources.length"
           class="icon-button"
           :disabled="localCalendarBusy"
@@ -1194,6 +1499,7 @@ onUnmounted(() => {
           aria-label="日历范围"
           ><option value="month">月视图</option>
           <option value="week">周视图</option>
+          <option value="hours">小时周历</option>
           <option value="gantt">甘特图</option></CustomSelect
         ><label class="check-label small"
           ><input
@@ -1220,7 +1526,14 @@ onUnmounted(() => {
           />已完成</label
         ><button class="icon-button" aria-label="上一个周期" @click="step(-1)">
           <ChevronLeft :size="15" /></button
-        ><button class="text-button" @click="today">今天</button
+        ><button
+          class="text-button"
+          :aria-keyshortcuts="
+            s.boot?.capabilities.platform === 'darwin' ? 'Meta+T' : 'Control+T'
+          "
+          @click="today"
+        >
+          今天</button
         ><button class="icon-button" aria-label="下一个周期" @click="step(1)">
           <ChevronRight :size="15" />
         </button>
@@ -1243,7 +1556,15 @@ onUnmounted(() => {
         <div class="list-filters">
           <button
             class="icon-button"
-            :class="{ 'filter-on': s.filterTags.length || s.hideCompleted }"
+            :class="{
+              'filter-on':
+                s.filterTags.length ||
+                s.hideCompleted ||
+                s.excludeTags.length ||
+                s.scheduleFilter ||
+                s.waitingFilter ||
+                s.tagMode === 'none',
+            }"
             aria-label="过滤显示"
             title="过滤显示"
             :aria-expanded="filters"
@@ -1274,10 +1595,43 @@ onUnmounted(() => {
                 "
               />显示已完成的任务</label
             >
-            <div class="filter-tag-options">
-              <small class="muted">标签（匹配任意所选标签）</small
+            <SavedFilters
+              @apply="
+                search = $event;
+                filters = false;
+              "
+            />
+            <div class="advanced-filters">
+              <CustomSelect v-model="s.scheduleFilter" aria-label="按计划筛选">
+                <option value="">全部日期</option>
+                <option v-if="listView === 'inbox'" value="inbox">
+                  待整理
+                </option>
+                <option value="today">今天到期</option>
+                <option value="week">本周到期</option>
+                <option value="overdue">已逾期</option>
+              </CustomSelect>
+              <CustomSelect
+                v-model="s.waitingFilter"
+                aria-label="按等待状态筛选"
+                ><option value="">
+                  {{ listView === "day" ? "可执行" : "全部状态" }}
+                </option>
+                <option value="waiting">等待中</option>
+                <option v-if="listView === 'day'" value="all">全部状态</option>
+                <option v-else value="active">可执行</option></CustomSelect
+              >
+            </div>
+            <CustomSelect v-model="s.tagMode" aria-label="标签匹配方式"
+              ><option value="any">任一所选标签</option>
+              <option value="all">全部所选标签</option>
+              <option value="none">无标签</option></CustomSelect
+            >
+            <div v-if="s.tagMode !== 'none'" class="filter-tag-options">
+              <small class="muted">勾选包含，减号排除</small
               ><label v-for="tag in s.tags" :key="tag.id"
                 ><input
+                  :aria-label="tag.name"
                   :checked="s.filterTags.includes(tag.id)"
                   type="checkbox"
                   @change="
@@ -1286,14 +1640,26 @@ onUnmounted(() => {
                         ? [...s.filterTags, tag.id]
                         : s.filterTags.filter((id) => id !== tag.id),
                     )
-                  "
-                /><span class="tag-chip" :style="tagStyle(tag)">{{
+                  " /><span class="tag-chip" :style="tagStyle(tag)">{{
                   tag.name
-                }}</span></label
+                }}</span
+                ><button
+                  class="icon-button exclude-tag"
+                  :class="{ excluded: s.excludeTags.includes(tag.id) }"
+                  :aria-label="
+                    (s.excludeTags.includes(tag.id) ? '取消排除 ' : '排除 ') +
+                    tag.name
+                  "
+                  @click.prevent="toggleExcluded(tag.id)"
+                >
+                  <Minus :size="13" /></button></label
               ><button
-                v-if="s.filterTags.length"
+                v-if="s.filterTags.length || s.excludeTags.length"
                 class="text-button"
-                @click="s.setTagFilters([])"
+                @click="
+                  s.excludeTags = [];
+                  s.setTagFilters([]);
+                "
               >
                 清除标签筛选
               </button>
@@ -1340,6 +1706,15 @@ onUnmounted(() => {
               "
             />
             <div class="depth-scale"><span>1 层</span><span>5 层</span></div>
+            <label v-if="listView === 'day'"
+              ><input
+                type="checkbox"
+                :checked="s.sortMode === 'origin'"
+                @change="
+                  s.sortMode = s.sortMode === 'origin' ? 'manual' : 'origin'
+                "
+              />按任务来源分组</label
+            >
             <div class="depth-commands">
               <button @click="s.resetExpansion(5)">全部展开</button>
               <button @click="s.resetExpansion(1)">全部折叠</button>
@@ -1375,7 +1750,7 @@ onUnmounted(() => {
           <Check v-if="batch" :size="16" /><ListChecks v-else :size="16" />
         </button>
         <template v-if="batch"
-          ><button
+          ><BatchTools /><button
             class="icon-button"
             aria-label="批量完成"
             :disabled="!s.selected.length"
@@ -1436,13 +1811,46 @@ onUnmounted(() => {
           <Trash2 :size="14" />
         </button>
       </div>
+      <div class="finder-back" v-if="previous && !finderMode">
+        <button class="text-button" @click="back">
+          <ArrowLeft :size="13" />{{ backLabel }}</button
+        ><button
+          class="icon-button"
+          aria-label="关闭返回入口"
+          @click="previous = undefined"
+        >
+          <X :size="13" />
+        </button>
+      </div>
+      <div
+        v-if="panel === 'tasks' && (s.showAll || (!roots.length && total > 0))"
+        class="list-explanation"
+      >
+        <span v-if="!s.showAll"
+          >{{
+            [
+              ["已完成", listCounts.hiddenCompleted],
+              ["日期", listCounts.hiddenDate],
+              ["标签", listCounts.hiddenTag],
+              ["等待", listCounts.hiddenWaiting],
+              ["搜索", listCounts.hiddenText],
+            ]
+              .filter((x) => x[1])
+              .map((x) => x.join(" "))
+              .join(" · ")
+          }}
+          项已隐藏</span
+        >
+        <button class="text-button" @click="temporarilyShowAll">
+          {{ s.showAll ? "恢复筛选" : "临时显示全部" }}
+        </button>
+      </div>
       <TaskList
         v-if="panel === 'tasks'"
         :roots="roots"
         :matches="matches"
         :keyword="keyword"
         :date="listView === 'inbox' ? null : s.date"
-        :editing="editor?.id"
         :batch="batch"
         @edit="chooseEditor"
         @drag="dragging = true"
@@ -1455,105 +1863,146 @@ onUnmounted(() => {
         class="list-footer"
         aria-label="任务完成统计"
       >
-        <span
-          v-if="roots.length && completed === roots.length"
-          v-motion
-          class="all-done"
+        <span v-if="total && completed === total" v-motion class="all-done"
           ><CheckCheck :size="13" /> 都完成了</span
         >
-        {{ completed }} / {{ roots.length }} 已完成
+        <span v-if="matches || s.scheduleFilter || s.waitingFilter"
+          >匹配 {{ listCounts.matched || 0 }} 项</span
+        >
+        <span v-if="listCounts.minutes" class="estimate-minutes"
+          >预计 {{ listCounts.minutes }} 分</span
+        >
+        <span>{{ completed }} / {{ total }} 已完成</span>
       </footer>
-      <GanttView
-        v-else-if="calendarMode === 'gantt'"
-        :start="month + '-01'"
-        :show-children="s.boot?.settings.calendarShowChildren === 'true'"
-        :show-completed="s.boot?.settings.calendarShowCompleted === 'true'"
-        @edit="openCalendarTask"
-        @changed="loadCalendar"
-      />
       <section
         v-else
-        class="calendar-workspace"
-        :class="{ 'week-mode': calendarMode === 'week' }"
+        class="calendar-workspace schedule"
+        :class="{ 'week-mode': calendarMode === 'week', linked: continuous }"
+        :style="{ '--columns': weekdays.length }"
       >
-        <div class="month-weekdays">
-          <span v-for="d in ['一', '二', '三', '四', '五', '六', '日']" :key="d"
-            >周{{ d }}</span
-          >
-        </div>
-        <div v-motion="calendarMode + calendarDays[0]" class="calendar-grid">
-          <div
-            v-for="day in calendarDays"
-            :key="day"
-            class="calendar-day"
-            :class="{
-              outside: calendarMode === 'month' && day.slice(0, 7) !== month,
-              today: day === s.boot?.today,
-              selected: drawer && day === activeDay,
-              inrange: isRange(day) && selectedDays.length > 1,
-              weekend: [0, 6].includes(parseDay(day).getDay()),
-            }"
-            :data-day="day"
-            role="group"
-            :aria-label="'日历日期 ' + day"
-            @pointerdown="rangeStart(day, $event)"
-            @pointerenter="rangeOver(day, $event)"
-            @click="pickDay(day, $event)"
-            @contextmenu="calendarContext(day, $event)"
-            @dragover.prevent
-            @drop="dropDate($event, day)"
-          >
-            <button
-              class="calendar-number"
-              :aria-label="day"
-              :disabled="day < '2000-01-01' || day > '2100-12-31'"
-            >
-              {{ Number(day.slice(-2))
-              }}<small v-if="holidays.find((h) => h.date === day)">{{
-                holidays.find((h) => h.date === day)?.name
-              }}</small>
-            </button>
-            <CalendarTaskScroll :label="day + ' 任务'">
-              <button
-                v-for="event in localEvents(day)"
-                :key="event.id"
-                class="calendar-task local-calendar-event"
-                :title="eventTime(event) + ' ' + event.title"
-                :aria-label="'查看本机日程：' + event.title"
-                @pointerdown.stop
-                @click.stop="localEvent = event"
-              >
-                {{ eventTime(event) }} {{ event.title }}
-              </button>
-              <button
-                v-for="t in calendarTasks(day)"
-                :key="t.id"
-                class="calendar-task"
-                :class="{ done: t.status === 'completed' }"
-                :title="
-                  t.parentId
-                    ? t.title + '（跟随主任务日期）'
-                    : t.status === 'pending'
-                      ? t.title + '（拖动调整当天日期）'
-                      : t.title
-                "
-                :data-calendar-task="t.id"
-                :aria-label="'编辑任务：' + t.title"
-                :draggable="!t.parentId && t.status === 'pending' && !s.saving"
-                @pointerdown.stop="
-                  !t.parentId &&
-                  t.status === 'pending' &&
-                  !s.saving &&
-                  startTaskDrag($event, t.id)
-                "
-                @click.stop="openCalendarTask(t)"
-                @dragstart.stop="calendarNativeDrag($event, t)"
-              >
-                {{ t.title }}
-              </button>
-            </CalendarTaskScroll>
+        <GanttView
+          v-if="calendarMode === 'gantt'"
+          :start="month + '-01'"
+          :query="calendarText"
+          :tag="calendarTag"
+          :show-children="s.boot?.settings.calendarShowChildren === 'true'"
+          :show-completed="s.boot?.settings.calendarShowCompleted === 'true'"
+          @edit="openCalendarTask"
+          @changed="loadCalendar"
+        />
+        <CalendarHours
+          v-else-if="calendarMode === 'hours'"
+          :days="calendarDays"
+          :tasks="calendar.tasks.value"
+          :events="calendar.events.value"
+          :blocks="extras.blocks"
+          :today="s.boot?.today"
+          @select="pickDay"
+          @event="localEvent = $event"
+          @slot="calendar.arrange"
+          @drop="dropDate"
+        />
+        <template v-else>
+          <div class="month-weekdays">
+            <span v-for="d in weekdays" :key="d">周{{ d }}</span>
           </div>
-        </div>
+          <div v-motion="calendarMode + calendarDays[0]" class="calendar-grid">
+            <div
+              v-for="day in calendarDays"
+              :key="day"
+              class="calendar-day"
+              :class="{
+                outside: calendarMode === 'month' && day.slice(0, 7) !== month,
+                today: day === s.boot?.today,
+                selected: drawer && day === activeDay,
+                inrange: isRange(day) && selectedDays.length > 1,
+                weekend: [0, 6].includes(parseDay(day).getDay()),
+              }"
+              :data-day="day"
+              role="group"
+              :aria-label="'日历日期 ' + day"
+              @pointerdown="rangeStart(day, $event)"
+              @pointerenter="rangeOver(day, $event)"
+              @click="pickDay(day, $event)"
+              @contextmenu="calendarContext(day, $event)"
+              @dragover.prevent
+              @drop="dropDate($event, day)"
+            >
+              <button
+                class="calendar-number"
+                :aria-label="day"
+                :disabled="day < '2000-01-01' || day > '2100-12-31'"
+              >
+                {{ Number(day.slice(-2))
+                }}<small v-if="holidays.find((h) => h.date === day)">{{
+                  holidays.find((h) => h.date === day)?.name
+                }}</small>
+              </button>
+              <CalendarTaskScroll :label="day + ' 任务'" @open="pickDay(day)">
+                <CountdownMarkers :day="day" />
+                <template
+                  v-for="(t, i) in calendarTasks(day)"
+                  :key="t?.id || i"
+                >
+                  <button
+                    v-if="t"
+                    class="calendar-task"
+                    :class="[
+                      { done: t.status === 'completed' },
+                      calendar.spanClass(t, day),
+                    ]"
+                    :title="
+                      t.title +
+                      (t.followParent
+                        ? ' · 跟随父任务，打开详情可独立排期'
+                        : t.status === 'pending'
+                          ? t.parentId
+                            ? ' · 在父任务范围内拖动排期'
+                            : ' · 拖动调整日期'
+                          : '')
+                    "
+                    :data-calendar-task="t.id"
+                    :aria-label="'编辑任务：' + t.title"
+                    :draggable="
+                      !t.followParent && t.status === 'pending' && !s.saving
+                    "
+                    @pointerdown.stop="
+                      !t.followParent &&
+                      t.status === 'pending' &&
+                      !s.saving &&
+                      startTaskDrag($event, t.id)
+                    "
+                    @click.stop="openCalendarTask(t)"
+                    @dragstart.stop="calendarNativeDrag($event, t)"
+                  >
+                    {{ t.parentId ? "↳ " : "" }}{{ t.title }}
+                  </button>
+                  <span v-else class="empty-lane" aria-hidden="true" />
+                </template>
+                <button
+                  v-for="event in localEvents(day)"
+                  :key="event.id"
+                  class="calendar-task local-calendar-event"
+                  :title="eventClock(event, day) + ' ' + event.title"
+                  :aria-label="'查看本机日程：' + event.title"
+                  @pointerdown.stop
+                  @click.stop="localEvent = event"
+                >
+                  {{ eventClock(event, day) }} {{ event.title }}
+                </button>
+              </CalendarTaskScroll>
+            </div>
+          </div>
+        </template>
+        <CalendarPlanEditor
+          v-if="movePlan"
+          v-bind="movePlan"
+          @close="movePlan = undefined"
+          @saved="
+            movePlan = undefined;
+            loadCalendar();
+          "
+        />
         <MotionPresence kind="drawer"
           ><aside v-if="drawer" class="day-drawer" aria-label="日期任务抽屉">
             <header class="drawer-header">
@@ -1572,9 +2021,37 @@ onUnmounted(() => {
                 <small>{{
                   repeatDays
                     ? "已选 " + repeatDays.length + " 天 · 设置任务时间范围"
-                    : roots.length + " 项任务"
+                    : calendarRoots.length + " 项任务"
                 }}</small>
               </div>
+              <span class="grow" />
+              <button
+                v-if="editor"
+                class="text-button"
+                @click="
+                  canLeaveEditor().then((ok) => {
+                    if (ok) editor = null;
+                  })
+                "
+              >
+                返回列表
+              </button>
+              <template v-if="!repeatDays">
+                <button
+                  class="icon-button"
+                  aria-label="抽屉前一天"
+                  @click="calendar.stepDrawer(-1)"
+                >
+                  <ChevronLeft :size="14" />
+                </button>
+                <button
+                  class="icon-button"
+                  aria-label="抽屉后一天"
+                  @click="calendar.stepDrawer(1)"
+                >
+                  <ChevronRight :size="14" />
+                </button>
+              </template>
               <button
                 class="icon-button"
                 aria-label="关闭日期任务"
@@ -1583,6 +2060,22 @@ onUnmounted(() => {
                 <X :size="16" />
               </button>
             </header>
+            <CalendarSlots
+              v-if="!editor && !repeatDays"
+              :key="activeDay"
+              :day="activeDay"
+              :tasks="calendar.tasks.value.get(activeDay) || []"
+              :events="calendar.busyEvents.value.get(activeDay) || []"
+              :hidden-sources="calendar.hidden.value"
+              :blocks="extras.blocks"
+              :initial="slotTask"
+              :minute="slotMinute"
+              @changed="calendar.refresh"
+              @close="
+                slotTask = undefined;
+                slotMinute = undefined;
+              "
+            />
             <RepeatTaskComposer
               v-if="repeatDays"
               :days="repeatDays"
@@ -1593,12 +2086,15 @@ onUnmounted(() => {
               v-else-if="editor"
               :key="editor.id"
               :task="editor"
+              :pasted-lines="splitText"
               embedded
               @close="editor = null"
             />
             <TaskList
               v-else
-              :roots="roots"
+              :roots="calendarRoots"
+              :keyword="calendarText"
+              :matches="calendar.matching.value"
               :date="activeDay"
               @edit="chooseEditor"
               @drag="dragging = true"
@@ -1616,7 +2112,7 @@ onUnmounted(() => {
                 :key="event.id"
                 @click="localEvent = event"
               >
-                <small>{{ eventTime(event) }}</small
+                <small>{{ eventClock(event, activeDay) }}</small
                 ><span>{{ event.title }}</span>
               </button>
             </section>
@@ -1630,29 +2126,15 @@ onUnmounted(() => {
       >
         {{ localCalendarError }}
       </p>
-      <section v-if="notices" v-motion:popover class="notice-panel">
-        <header>
-          <strong>错过的提醒</strong
-          ><button
-            class="icon-button"
-            aria-label="关闭提醒记录"
-            @click="notices = false"
-          >
-            <X :size="14" />
-          </button>
-        </header>
-        <p v-if="!s.boot?.notices.length" class="muted">没有错过的提醒。</p>
-        <p v-for="n in s.boot?.notices" :key="n.id">
-          {{ n.title }} <small>{{ new Date(n.fireAt).toLocaleString() }}</small>
-        </p>
-        <button
-          v-if="s.boot?.notices.length"
-          class="text-button"
-          @click="s.run(() => api('DismissNotices')).then(() => s.metadata())"
-        >
-          清空记录
-        </button>
-      </section>
+      <NoticeCenter
+        v-if="notices"
+        :incoming="incomingNotice"
+        @close="
+          notices = false;
+          incomingNotice = undefined;
+        "
+        @open="locateNotice"
+      />
     </template>
     <div
       v-if="s.error && !settingsOpen && !transfer"
@@ -1704,6 +2186,7 @@ onUnmounted(() => {
   <LocalEventDetails
     v-if="localEvent"
     :event="localEvent"
+    @created="loadCalendar"
     @close="localEvent = null"
   />
   <div v-if="s.maintenance" class="maintenance-mask" role="status">

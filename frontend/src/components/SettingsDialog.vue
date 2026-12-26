@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import CustomSelect from "./CustomSelect.vue";
+import SettingsSearch from "./SettingsSearch.vue";
+import ShortcutRecorder from "./ShortcutRecorder.vue";
+import PreferencePreview from "./PreferencePreview.vue";
 import { canLeaveEditor } from "../composables/editorGuard";
+import NotificationSettings from "./NotificationSettings.vue";
 import TagSettings from "./TagSettings.vue";
 import LocalCalendarSettings from "./LocalCalendarSettings.vue";
 import { restoreDialogFocus } from "../composables/dialogFocus";
-import { ref, watch, onMounted, onUnmounted } from "vue";
+import { ref, watch, onMounted, onUnmounted, nextTick } from "vue";
 import {
   X,
   Settings2,
@@ -16,10 +20,11 @@ import {
   FolderOpen,
   Archive,
   RotateCcw,
+  PanelsTopLeft,
   Bell,
   ExternalLink,
 } from "lucide-vue-next";
-import { api, confirmAction, listen } from "../api";
+import { api, confirmAction, listen, previewMode } from "../api";
 import { type Backup } from "../api/types";
 import { useTodo } from "../stores/todo";
 const props = defineProps<{ initialTab?: string }>();
@@ -31,7 +36,6 @@ const s = useTodo(),
   windowKey = ref(s.key === "quick" ? "main" : s.key),
   windowMode = ref("normal"),
   opacity = ref(1),
-  bindings = ref<Record<string, string>>({ main: "", quick: "", mini: "" }),
   latestRelease = ref<{
     version: string;
     available: boolean;
@@ -69,9 +73,6 @@ watch(
     if (!boot || initialized) return;
     initialized = true;
     emoji.value = boot.settings.emoji || "☺";
-    for (const key of ["main", "quick", "mini"])
-      bindings.value[key] =
-        boot.settings["shortcut" + key[0].toUpperCase() + key.slice(1)] || "";
     readWindow();
   },
   { immediate: true },
@@ -170,6 +171,13 @@ async function downloadUpdate() {
     downloading.value = false;
   }
 }
+async function changeMotion(event: Event) {
+  const level = (event.target as HTMLInputElement).value;
+  await s.run(() =>
+    api("Settings", { animation: String(level !== "off"), motionLevel: level }),
+  );
+  await s.metadata();
+}
 async function checkUpdate() {
   if (!(await saveProxy())) return;
   checking.value = true;
@@ -201,10 +209,59 @@ async function configure() {
   );
   await s.metadata();
 }
-async function binding(key: string) {
-  await s.run(() => api("Shortcut", key, bindings.value[key]));
-  await s.metadata();
-  if (!s.error) s.inform("快捷键已生效");
+const hasLayout = ref(false),
+  layoutBusy = ref(false);
+let highlightTimer: ReturnType<typeof setTimeout>;
+async function loadLayout() {
+  if (!previewMode) hasLayout.value = await api<boolean>("HasDisplayLayout");
+}
+watch(
+  tab,
+  async (v) => {
+    if (v === "appearance") await loadLayout();
+  },
+  { immediate: true },
+);
+onUnmounted(() => clearTimeout(highlightTimer));
+async function gather(restore: boolean) {
+  layoutBusy.value = true;
+  try {
+    if (previewMode) {
+      s.inform("请在桌面应用中管理多个显示器");
+      return;
+    }
+    await api("GatherWindows", restore);
+    await loadLayout();
+    s.inform(restore ? "已恢复窗口布局" : "已移到当前屏幕，可随时恢复");
+  } catch (e) {
+    s.error = String(e);
+  } finally {
+    layoutBusy.value = false;
+  }
+}
+async function jump(next: string, key: string) {
+  await switchTab(next);
+  if (tab.value !== next) return;
+  await nextTick();
+  const pane = dialog.value?.querySelector(".settings-content");
+  const target = pane?.querySelector<HTMLElement>(
+    '[data-setting="' + key + '"]',
+  );
+  if (!target) return;
+  pane
+    ?.querySelector(".preference-highlight")
+    ?.classList.remove("preference-highlight");
+  target.classList.add("preference-highlight");
+  target.scrollIntoView({ block: "center" });
+  const focused =
+    target.querySelector<HTMLElement>("input,button,textarea") || target;
+  if (focused === target) target.tabIndex = -1;
+  focused.focus({ preventScroll: true });
+  clearTimeout(highlightTimer);
+  highlightTimer = setTimeout(
+    () => target.classList.remove("preference-highlight"),
+    1800,
+  );
 }
 async function loadBackups() {
   try {
@@ -262,7 +319,11 @@ async function migrate() {
   >
     <header class="dialog-header">
       <span>设置 · {{ tabs.find((t) => t.id === tab)?.label }}</span
-      ><button class="icon-button" aria-label="关闭设置" @click="emit('close')">
+      ><SettingsSearch @jump="jump" /><button
+        class="icon-button"
+        aria-label="关闭设置"
+        @click="emit('close')"
+      >
         <X :size="18" />
       </button>
     </header>
@@ -272,25 +333,28 @@ async function migrate() {
           v-for="t in tabs"
           :key="t.id"
           :class="{ active: tab === t.id }"
-          :title="t.label"
+          :aria-label="t.label"
+          :data-tip="'打开' + t.label + '设置'"
           :aria-current="tab === t.id ? 'page' : undefined"
           @click="switchTab(t.id)"
         >
-          <component :is="t.icon" :size="16" />{{ t.label }}
+          <component :is="t.icon" :size="16" aria-hidden="true" /><span>{{
+            t.label
+          }}</span>
         </button>
       </nav>
-      <div v-motion="tab" class="settings-content">
-        <TagSettings v-if="tab === 'tags'" />
+      <div v-motion="tab" class="settings-content" :data-panel="tab">
+        <div v-if="tab === 'tags'" data-setting="tags"><TagSettings /></div>
         <template v-if="tab === 'general'"
-          ><h2>按自己的节奏安排</h2>
+          ><h2>任务与提醒</h2>
           <p class="muted section-description"></p>
-          <label class="setting-row"
+          <label data-setting="startup" class="setting-row"
             ><span>登录时启动<small>静默进入菜单栏或托盘</small></span
             ><input
               type="checkbox"
               :checked="s.boot?.autostart"
               @change="auto" /></label
-          ><label class="setting-row"
+          ><label data-setting="postpone" class="setting-row"
             ><span
               >未完成任务自动延期<small
                 >未完成时自动延长结束时间，开始时间保持不变</small
@@ -299,25 +363,25 @@ async function migrate() {
               type="checkbox"
               :checked="s.boot?.settings.autoPostpone !== 'false'"
               @change="s.setting('autoPostpone', checkbox($event))" /></label
-          ><label class="setting-row"
+          ><label data-setting="done" class="setting-row"
             ><span>完成项置底<small>在每个同级列表中保留完整子树</small></span
             ><input
               type="checkbox"
               :checked="s.boot?.settings.completedBottom === 'true'"
               @change="s.setting('completedBottom', checkbox($event))" /></label
-          ><label class="setting-row"
+          ><label data-setting="entry" class="setting-row"
             ><span>Tab 连续录入<small>关闭时使用系统键盘导航</small></span
             ><input
               type="checkbox"
               :checked="s.boot?.settings.tabEntry === 'true'"
               @change="s.setting('tabEntry', checkbox($event))" /></label
-          ><label class="setting-row"
+          ><label data-setting="sound" class="setting-row"
             ><span>提醒声音</span
             ><input
               type="checkbox"
               :checked="s.boot?.settings.sound === 'true'"
               @change="s.setting('sound', checkbox($event))" /></label
-          ><label class="setting-row"
+          ><label data-setting="focus" class="setting-row"
             ><span>默认专注分钟数</span
             ><input
               class="small-input"
@@ -341,20 +405,11 @@ async function migrate() {
               <Bell :size="14" />申请权限
             </button>
           </div>
-          <button
-            v-if="!s.boot?.notificationAllowed"
-            class="text-button"
-            @click="s.run(() => api('OpenNotificationSettings'))"
-          >
-            打开系统通知设置
-          </button>
-          <p class="quiet-note">
-            关闭主窗口会继续在后台运行；明确退出后停止提醒调度。
-          </p></template
-        >
+          <NotificationSettings data-setting="notifications" />
+        </template>
         <template v-if="tab === 'appearance'"
           ><h2>轻一点，清楚一点</h2>
-          <label class="setting-row"
+          <label data-setting="theme" class="setting-row"
             ><span>主题</span
             ><CustomSelect
               :model-value="s.boot?.settings.theme"
@@ -365,13 +420,54 @@ async function migrate() {
               <option value="light">浅色</option>
               <option value="dark">深色</option>
             </CustomSelect></label
-          ><label class="setting-row"
-            ><span>动态效果<small>始终遵从系统减少动态效果设置</small></span
+          ><label data-setting="type" class="setting-row">
+            <span>正文字号<small>待办、描述和辅助文字</small></span>
+            <CustomSelect
+              aria-label="正文字号"
+              :model-value="s.boot?.settings.typeSize"
+              @change="set('typeSize', $event)"
+            >
+              <option value="normal">默认</option>
+              <option value="medium">中号</option>
+              <option value="large">大号</option>
+            </CustomSelect></label
+          >
+          <label data-setting="density" class="setting-row"
+            ><span>清单间距</span
+            ><CustomSelect
+              aria-label="清单间距"
+              :model-value="s.boot?.settings.density"
+              @change="set('density', $event)"
+            >
+              <option value="compact">紧凑</option>
+              <option value="standard">标准</option>
+              <option value="relaxed">宽松</option>
+            </CustomSelect></label
+          >
+          <label data-setting="motion" class="setting-row"
+            ><span>动态效果<small>遵从系统减少动态效果设置</small></span>
+            <CustomSelect
+              aria-label="动态效果"
+              :model-value="
+                s.boot?.settings.animation === 'false'
+                  ? 'off'
+                  : s.boot?.settings.motionLevel
+              "
+              @change="changeMotion"
+            >
+              <option value="full">完整</option>
+              <option value="light">轻量</option>
+              <option value="off">关闭</option>
+            </CustomSelect></label
+          >
+          <label data-setting="stars" class="setting-row"
+            ><span>打字星光</span
             ><input
               type="checkbox"
-              :checked="s.boot?.settings.animation === 'true'"
-              @change="s.setting('animation', checkbox($event))"
+              :checked="s.boot?.settings.typingStars !== 'false'"
+              @change="s.setting('typingStars', checkbox($event))"
           /></label>
+          <PreferencePreview />
           <h3>窗口显示</h3>
           <label class="field"
             ><span>窗口</span
@@ -387,7 +483,7 @@ async function migrate() {
             ></label
           >
           <div class="field-grid">
-            <label class="field"
+            <label data-setting="level" class="field"
               ><span>显示层级</span
               ><CustomSelect v-model="windowMode" aria-label="显示层级">
                 <option value="normal">普通窗口</option>
@@ -399,7 +495,7 @@ async function migrate() {
                   桌面模式 / 置底
                 </option>
               </CustomSelect></label
-            ><label class="field"
+            ><label data-setting="opacity" class="field"
               ><span>背景不透明度 {{ Math.round(opacity * 100) }}%</span
               ><input
                 v-model.number="opacity"
@@ -413,40 +509,43 @@ async function migrate() {
                 step="0.05"
             /></label>
           </div>
-          <button class="button" @click="configure">应用窗口设置</button
-          ><button
-            class="text-button"
-            @click="s.run(() => api('ResetWindows'))"
-          >
-            <RotateCcw :size="13" />重置窗口位置
-          </button>
+          <div class="window-options" data-setting="gather">
+            <button class="button" @click="configure">应用窗口设置</button
+            ><button
+              class="text-button"
+              @click="s.run(() => api('ResetWindows'))"
+            >
+              <RotateCcw :size="13" />重置窗口位置
+            </button>
+            <button
+              class="text-button"
+              :disabled="layoutBusy"
+              title="将已打开的窗口移至设置窗口所在显示器，保留原布局"
+              @click="gather(false)"
+            >
+              <PanelsTopLeft :size="13" />收拢到此屏
+            </button>
+            <button
+              class="text-button"
+              v-if="hasLayout"
+              :disabled="layoutBusy"
+              title="重新连接原显示器后恢复窗口位置"
+              @click="gather(true)"
+            >
+              <RotateCcw :size="13" />恢复多屏布局
+            </button>
+          </div>
           <p class="quiet-note">
             背景透明度保留文字可读性。桌面模式在系统安全界面和全屏应用下的行为受系统限制。
           </p></template
         >
         <template v-if="tab === 'keys'"
-          ><h2>少一点切换</h2>
-          <p class="muted section-description">
-            全局快捷键在应用后台运行时同样生效。留空可取消绑定；系统冲突时保留原配置。
-          </p>
-          <label
-            v-for="(label, key) in {
-              main: '显示 / 隐藏主窗口',
-              quick: '快速新增任务',
-            }"
-            :key="key"
-            class="field"
-            ><span>{{ label }}</span>
-            <div class="inline-actions">
-              <input
-                v-model="bindings[key]"
-                placeholder="如 CmdOrCtrl+Shift+J"
-                :aria-label="label"
-              /><button class="button" @click="binding(key)">应用</button>
-            </div></label
-          >
-          <h3>应用内操作</h3>
+          ><h2>全局快捷键</h2>
+          <ShortcutRecorder data-setting="shortcuts" />
+          <h3 data-setting="guide">应用内操作</h3>
           <dl class="key-help">
+            <dt>专注当前任务</dt>
+            <dd>⌘ / Ctrl + Shift + F</dd>
             <dt>新增任务</dt>
             <dd>⌘ / Ctrl + N</dd>
             <dt>添加任意层级子任务</dt>
@@ -466,12 +565,12 @@ async function migrate() {
           </dl></template
         >
         <template v-if="tab === 'data'"
-          ><h2>数据由你掌握</h2>
-          <LocalCalendarSettings />
+          ><h2>本地数据</h2>
+          <div data-setting="calendar"><LocalCalendarSettings /></div>
           <p class="muted section-description">
             完整备份用于恢复全部规则与任务树。
           </p>
-          <label class="field"
+          <label data-setting="directory" class="field"
             ><span>当前数据目录</span
             ><output class="path-output">{{ s.boot?.dataDir }}</output></label
           >
@@ -480,7 +579,7 @@ async function migrate() {
               <FolderOpen :size="14" />打开目录</button
             ><button class="button" @click="migrate">迁移目录</button>
           </div>
-          <h3>完整数据库备份</h3>
+          <h3 data-setting="backups">完整数据库备份</h3>
           <div class="inline-actions">
             <button class="button primary" @click="backup">
               <Archive :size="14" />立即备份</button
@@ -510,7 +609,7 @@ async function migrate() {
               ><button class="button" @click="restore(b.name)">恢复</button>
             </div>
           </div>
-          <h3>节假日</h3>
+          <h3 data-setting="days">节假日</h3>
           <p class="muted small">
             导入 JSON 数组，字段为 date、name、kind（holiday/workday）、source
             和 version。未配置年份仅显示周末，不推断调休。
@@ -520,13 +619,19 @@ async function migrate() {
           </button></template
         >
         <template v-if="tab === 'about'"
-          ><img class="about-app-icon" src="/appicon.svg" alt="SimpleTodo" />
-          <h2>SimpleTodo</h2>
-          <p class="muted">版本 {{ s.boot?.version }} · 把每一天安排得刚刚好</p>
+          ><div class="about-product">
+            <img class="about-app-icon" src="/appicon.svg" alt="" />
+            <div>
+              <h2>SimpleTodo</h2>
+              <p class="muted">
+                版本 {{ s.boot?.version }} · 把每一天安排得刚刚好
+              </p>
+            </div>
+          </div>
           <p class="about-copy">
             简洁地记录、安排与完成。所有任务数据仅存放在本地电脑上。
           </p>
-          <h3>发布与更新</h3>
+          <h3 data-setting="version">发布与更新</h3>
           <p class="muted small">
             从 GitHub Release 检查并下载适合当前电脑的安装包。
           </p>
@@ -534,7 +639,7 @@ async function migrate() {
             class="update-proxy"
             :disabled="!proxyLoaded || checking || downloading || proxySaving"
           >
-            <label class="setting-row"
+            <label data-setting="proxy" class="setting-row"
               ><span>更新代理</span
               ><CustomSelect v-model="proxy.mode" aria-label="更新代理"
                 ><option value="system">系统代理</option>
@@ -675,3 +780,42 @@ const CheckMark = defineComponent({
 });
 export default { components: { CheckMark } };
 </script>
+
+<style scoped>
+.settings-dialog > .dialog-header {
+  overflow: visible;
+  position: relative;
+  z-index: 9;
+  gap: 8px;
+}
+.window-options {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.settings-content :deep(.preference-highlight) {
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 5px var(--accent-soft);
+  border-radius: 5px;
+  outline: none;
+}
+.settings-dialog .settings-content > h2 {
+  font-size: 16px;
+  letter-spacing: -0.01em;
+  font-weight: 590;
+  margin: 0 0 15px;
+}
+.settings-dialog .settings-content > h3 {
+  font-size: 13px;
+  font-weight: 560;
+}
+.settings-dialog .settings-content > .setting-row {
+  padding-block: 10px;
+}
+.settings-dialog .settings-content > div[data-setting] {
+  min-width: 0;
+}
+</style>
+<style src="../styles/settings-layout.css"></style>

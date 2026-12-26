@@ -76,13 +76,19 @@ test("标签可多选、搜索、新增、筛选和显示，并可设置顺序",
   ).toBeEnabled();
   await page.screenshot({ path: "../.impeccable/review/workspace-tags.png" });
 });
-test("新任务默认当天结束，切换未来日期不提前延期", async ({ page, request }) => {
+test("新任务默认当天结束，切换未来日期不提前延期", async ({
+  page,
+  request,
+}) => {
   await call(request, "Settings", { autoPostpone: "true" });
   const boot = await call(request, "Boot");
   await page.goto("/?preview=1");
   await add(page, "只安排在今天");
   await page.getByLabel("新待办标题", { exact: true }).press("Escape");
-  const current = await call(request, "Query", { view: "day", date: boot.today });
+  const current = await call(request, "Query", {
+    view: "day",
+    date: boot.today,
+  });
   const task = current.tasks.find((t: any) => t.title === "只安排在今天");
   const end = new Date(boot.today + "T23:59:59.999").getTime();
   expect(task.endAt).toBe(end);
@@ -94,14 +100,13 @@ test("新任务默认当天结束，切换未来日期不提前延期", async ({
     await page.getByLabel("后一天", { exact: true }).click();
     await expect(row(page, task.title)).toHaveCount(0);
     const future = await call(request, "Query", { view: "day", date: target });
-    expect(future.tasks.some((t: any) => t.seriesId === task.seriesId)).toBe(false);
+    expect(future.tasks.some((t: any) => t.seriesId === task.seriesId)).toBe(
+      false,
+    );
   }
   expect((await call(request, "FindTask", task.id)).endAt).toBe(end);
 });
-test("范围任务完成时更新结束时间并停止后续日期", async ({
-  page,
-  request,
-}) => {
+test("范围任务完成时更新结束时间并停止后续日期", async ({ page, request }) => {
   const boot = await call(request, "Boot");
   await page.goto("/?preview=1");
   await add(page, "完成后停止安排");
@@ -131,13 +136,23 @@ test("范围任务完成时更新结束时间并停止后续日期", async ({
   await call(
     request,
     "SetTaskSpan",
-    { commandId: crypto.randomUUID(), id: t.id, rootId: t.id, expectedVersion: t.version },
+    {
+      commandId: crypto.randomUUID(),
+      id: t.id,
+      rootId: t.id,
+      expectedVersion: t.version,
+    },
     t.startAt,
     new Date(tomorrow + "T23:59:59").getTime(),
   );
   await page.reload();
-  const generated = await call(request, "Query", { view: "day", date: tomorrow });
-  expect(generated.tasks.some((x: any) => x.seriesId === t.seriesId)).toBe(true);
+  const generated = await call(request, "Query", {
+    view: "day",
+    date: tomorrow,
+  });
+  expect(generated.tasks.some((x: any) => x.seriesId === t.seriesId)).toBe(
+    true,
+  );
   await row(page, t.title)
     .getByLabel("完成任务及所有后代", { exact: true })
     .click();
@@ -360,6 +375,9 @@ test("今日边框跟随日期连续滑动，跨日自动进入新的一天", as
   const d = new Date(today + "T12:00:00");
   d.setDate(d.getDate() + 1);
   today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  // The app refreshes on wake, on a midnight timer and on change events.
+  // Simulate the clock crossing midnight while the window is in the background.
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(selected).toHaveAttribute("data-timeline-day", today, {
     timeout: 10000,
   });

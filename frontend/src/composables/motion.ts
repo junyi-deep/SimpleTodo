@@ -27,7 +27,12 @@ export function runMotion(
     done();
     return;
   }
-  const control = animate(el, frames, { duration, ease: [...ease] });
+  const light = document.documentElement.dataset.motion === "light";
+  const control = animate(
+    el,
+    light && frames.opacity ? { opacity: frames.opacity } : frames,
+    { duration: light ? Math.min(0.1, duration) : duration, ease: [...ease] },
+  );
   const finish = () => {
     if (active.get(el) !== state) return;
     control.cancel(); // Release inline/WAAPI styles; CSS remains the source of truth.

@@ -23,6 +23,8 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
+const schemaVersion = 9
+
 type Engine struct {
 	zone        atomic.Pointer[time.Location]
 	lock        *flock.Flock
@@ -38,7 +40,7 @@ type Engine struct {
 	periodModel bool
 }
 
-var defaults = map[string]string{"skippedUpdateVersion": "", "dayFilterTags": "[]", "inboxFilterTags": "[]", "showTags": "false", "calendarShowChildren": "false", "calendarShowCompleted": "false", "reviewNoteWidth": "33", "expandDepth": "2", "dayShowCompleted": "true", "inboxShowCompleted": "false", "dayShowRecurring": "true", "inboxShowRecurring": "true", "theme": "system", "autoPostpone": "true", "completedBottom": "true", "titleClick": "edit", "tabEntry": "false", "sound": "true", "focusMinutes": "25", "emoji": "☺", "miniView": "today", "miniPending": "true", "edgeHide": "false", "releaseURL": "", "shortcutMain": "", "shortcutMini": "", "shortcutQuick": "", "onboarding": "false", "animation": "true", "notificationPrompted": "false", "autostartConfigured": "false"}
+var defaults = map[string]string{"weekMode": "monday", "motionLevel": "full", "typingStars": "true", "typeSize": "normal", "density": "compact", "rollWorkdays": "false", "skippedUpdateVersion": "", "dayFilterTags": "[]", "inboxFilterTags": "[]", "showTags": "false", "calendarShowChildren": "false", "calendarShowCompleted": "false", "reviewNoteWidth": "33", "expandDepth": "2", "dayShowCompleted": "true", "inboxShowCompleted": "false", "dayShowRecurring": "true", "inboxShowRecurring": "true", "theme": "system", "autoPostpone": "true", "completedBottom": "true", "titleClick": "edit", "tabEntry": "false", "sound": "true", "focusMinutes": "25", "emoji": "☺", "miniView": "today", "miniPending": "true", "edgeHide": "false", "releaseURL": "", "shortcutMain": "", "shortcutMini": "", "shortcutQuick": "", "shortcutSelection": "", "onboarding": "false", "animation": "true", "notificationPrompted": "false", "autostartConfigured": "false"}
 
 func Open(dir string) (*Engine, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -104,7 +106,7 @@ func (e *Engine) openDB() error {
 		}
 	} else {
 		var version int
-		if er := db.QueryRow("SELECT max(version) FROM schema_migrations").Scan(&version); er != nil || version < 1 || version > 5 {
+		if er := db.QueryRow("SELECT max(version) FROM schema_migrations").Scan(&version); er != nil || version < 1 || version > schemaVersion {
 			db.Close()
 			return fail("SCHEMA_ERROR", "数据库版本不受当前版本支持，请保留原文件")
 		}
@@ -122,7 +124,7 @@ func (e *Engine) openDB() error {
 		return err
 	}
 	// Back up the original file once, even when skipping several releases.
-	files := []string{"002_interaction_calendar.sql", "003_workspace.sql", "004_tag_colors.sql", "005_task_plans.sql"}
+	files := []string{"002_interaction_calendar.sql", "003_workspace.sql", "004_tag_colors.sql", "005_task_plans.sql", "006_tasks.sql", "007_review.sql", "008_calendar.sql", "009_time.sql"}
 	for i, name := range files {
 		v := i + 2
 		data, er := migrations.ReadFile("migrations/" + name)
@@ -313,6 +315,22 @@ func (e *Engine) SaveSettings(m map[string]string) error {
 			if json.Unmarshal([]byte(v), &ids) != nil || len(ids) > 200 {
 				return fail("VALIDATION_ERROR", "标签筛选值无效")
 			}
+		case "weekMode":
+			if !contains([]string{"monday", "sunday", "workweek"}, v) {
+				return fail("VALIDATION_ERROR", "无效周模式")
+			}
+		case "typeSize":
+			if !contains([]string{"normal", "medium", "large"}, v) {
+				return fail("VALIDATION_ERROR", "无效字号")
+			}
+		case "density":
+			if !contains([]string{"compact", "standard", "relaxed"}, v) {
+				return fail("VALIDATION_ERROR", "无效密度")
+			}
+		case "motionLevel":
+			if !contains([]string{"full", "light", "off"}, v) {
+				return fail("VALIDATION_ERROR", "无效动效")
+			}
 		case "expandDepth":
 			n, er := strconv.Atoi(v)
 			if er != nil || n < 1 || n > 5 {
@@ -340,7 +358,7 @@ func (e *Engine) SaveSettings(m map[string]string) error {
 			if er != nil || n < 1 || n > 180 {
 				return fail("VALIDATION_ERROR", "专注时长为 1—180 分钟")
 			}
-		case "dayShowCompleted", "inboxShowCompleted", "dayShowRecurring", "inboxShowRecurring", "autoPostpone", "completedBottom", "tabEntry", "sound", "miniPending", "edgeHide", "onboarding", "animation", "notificationPrompted", "autostartConfigured", "showTags", "calendarShowChildren", "calendarShowCompleted":
+		case "typingStars", "rollWorkdays", "dayShowCompleted", "inboxShowCompleted", "dayShowRecurring", "inboxShowRecurring", "autoPostpone", "completedBottom", "tabEntry", "sound", "miniPending", "edgeHide", "onboarding", "animation", "notificationPrompted", "autostartConfigured", "showTags", "calendarShowChildren", "calendarShowCompleted":
 			if v != "true" && v != "false" {
 				return fail("VALIDATION_ERROR", "无效开关值")
 			}
@@ -356,7 +374,7 @@ func (e *Engine) SaveSettings(m map[string]string) error {
 		return err
 	}
 	if err = tx.Commit(); err == nil {
-		if _, ok := m["autoPostpone"]; ok {
+		if _, ok := m["autoPostpone"]; ok || m["rollWorkdays"] != "" {
 			e.lastDay = ""
 		}
 		e.signal()
@@ -424,47 +442,66 @@ func (e *Engine) Query(q Query) (Snapshot, error) {
 		rootSQL = "SELECT id FROM (SELECT id,planned_date,sort_order,row_number() OVER (PARTITION BY coalesce(series_id,id) ORDER BY abs(julianday(planned_date)-julianday(?)),planned_date DESC,id) rn FROM tasks WHERE " + where + ") WHERE rn=1 ORDER BY planned_date IS NULL,planned_date,sort_order,id LIMIT ?"
 		args = append(args, result.Today, result.Today)
 	}
-	args = append(args, q.Limit+1)
-	rows, err := e.db.Query(rootSQL, args...)
-	if err != nil {
-		return result, err
-	}
-	ids := []any{}
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			rows.Close()
+	if q.Filter != nil && (q.View == "day" && q.Date == q.End || q.View == "inbox" || q.View == "all") {
+		if err := e.filteredList(q, &result, rootSQL, args); err != nil {
 			return result, err
 		}
-		ids = append(ids, id)
-	}
-	if err = rows.Close(); err != nil {
-		return result, err
-	}
-	if len(ids) > q.Limit {
-		result.Truncated = true
-		ids = ids[:q.Limit]
-	}
-	if len(ids) > 0 {
-		rows, err = e.db.Query("SELECT "+columns+" FROM tasks WHERE root_id IN ("+strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")+") ORDER BY sort_order,id", ids...)
+	} else {
+		args = append(args, q.Limit+1)
+		rows, err := e.db.Query(rootSQL, args...)
 		if err != nil {
 			return result, err
 		}
-		result.Tasks, err = readTasks(rows)
-		if err != nil {
-			return result, err
-		}
-	}
-	if e.periodModel {
-		if q.View == "day" || q.View == "month" {
-			extra, truncated, er := e.projectRange(q.Date, q.End, q.Limit-len(ids))
-			if er != nil {
-				return result, er
+		ids := []any{}
+		for rows.Next() {
+			var id string
+			if err = rows.Scan(&id); err != nil {
+				rows.Close()
+				return result, err
 			}
-			result.Tasks = append(result.Tasks, extra...)
-			result.Truncated = result.Truncated || truncated
+			ids = append(ids, id)
 		}
-		result.Tasks = visibleTasks(result.Tasks, e.location())
+		if err = rows.Close(); err != nil {
+			return result, err
+		}
+		if len(ids) > q.Limit {
+			result.Truncated = true
+			ids = ids[:q.Limit]
+		}
+		if len(ids) > 0 {
+			rows, err = e.db.Query("SELECT "+columns+" FROM tasks WHERE root_id IN ("+strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")+") ORDER BY sort_order,id", ids...)
+			if err != nil {
+				return result, err
+			}
+			result.Tasks, err = readTasks(rows)
+			if err != nil {
+				return result, err
+			}
+		}
+		if e.periodModel {
+			if q.View == "day" || q.View == "month" {
+				extra, truncated, er := e.projectRange(q.Date, q.End, q.Limit-len(ids))
+				if er != nil {
+					return result, er
+				}
+				result.Tasks = append(result.Tasks, extra...)
+				result.Truncated = result.Truncated || truncated
+			}
+			result.Tasks = visibleTasks(result.Tasks, e.location())
+		}
+	}
+	if err := attachDetails(e.db, result.Tasks); err != nil {
+		return result, err
+	}
+	if err := e.attachReminders(e.db, result.Tasks); err != nil {
+		return result, err
+	}
+	var err error
+	if q.Filter != nil && (q.View == "all" || q.View == "day" && q.Date == result.Today) {
+		result.FollowUps, err = e.dueFollowUps(result.Today)
+		if err != nil {
+			return result, err
+		}
 	}
 	pendingCount := "count(*)"
 	if e.periodModel {
@@ -516,6 +553,11 @@ func (e *Engine) mutate(c Command, op string, fn func(map[string]Task, int64) er
 	if err = e.materializeTx(tx, c.RootID, c.AfterID); err != nil {
 		return nil, err
 	}
+	if op == "calendar-range" {
+		if err = e.resolveCalendarAnchor(tx, &c); err != nil {
+			return nil, err
+		}
+	}
 	m, err := treeTx(tx, c.RootID)
 	if err != nil {
 		return nil, err
@@ -533,12 +575,58 @@ func (e *Engine) mutate(c Command, op string, fn func(map[string]Task, int64) er
 		return nil, fail("NOT_FOUND", "任务不存在")
 	}
 	now := e.now().UnixMilli()
-	if err = fn(m, now); err != nil {
+	if label := map[string]string{"delete": "删除任务", "complete": "更改完成状态", "reparent": "移动层级"}[op]; label != "" {
+		var deleted []string
+		if op == "delete" {
+			deleted = []string{c.ID}
+		}
+		if err = recordChangeTx(tx, label, []string{c.RootID}, deleted, now); err != nil {
+			return nil, err
+		}
+	}
+	if (op == "create" || op == "create-node" || op == "tags") && len(c.TagIDs) > 0 {
+		valid, er := tagNames(tx)
+		if er != nil {
+			return nil, er
+		}
+		seen := map[string]bool{}
+		for _, k := range c.TagIDs {
+			if seen[k] || valid[k] == "" {
+				return nil, fail("VALIDATION_ERROR", "标签已变化，请重新选择")
+			}
+			seen[k] = true
+		}
+	}
+	if fn == nil && c.Calendar != nil {
+		err = e.applyCalendarEdit(c, m, now)
+	} else {
+		err = fn(m, now)
+	}
+	if err != nil {
 		return nil, err
+	}
+	if (op == "create" || op == "create-node") && (len(c.TagIDs) != 0 || len(c.CaptureTags) != 0) {
+		node := m[c.ID]
+		if node.TagIDs, err = captureTagsTx(tx, c.TagIDs, c.CaptureTags); err != nil {
+			return nil, err
+		}
+		m[c.ID] = node
 	}
 	// Resolve omitted scheduled creation bounds after receipt validation so retries keep
 	// their original request hash. Explicitly empty end times remain unbounded.
-	if e.periodModel && op == "create" && c.Date != nil && c.Span == nil && c.RepeatRule == nil {
+	if e.periodModel && op == "move" && c.Date != nil && old[c.ID].Date == nil && c.Span == nil {
+		t := m[c.ID]
+		day, er := time.ParseInLocation(time.DateOnly, *c.Date, e.location())
+		if er != nil {
+			return nil, er
+		}
+		t.StartAt = day.UnixMilli()
+		if *c.Date == today(e.localNow()) {
+			t.StartAt = now
+		}
+		m[c.ID] = t
+	}
+	if e.periodModel && (op == "create" || op == "move" && old[c.ID].Date == nil) && c.Date != nil && c.Span == nil && c.RepeatRule == nil {
 		t := m[c.ID]
 		start := t.StartAt
 		if start == 0 {
@@ -671,10 +759,13 @@ func (e *Engine) mutate(c Command, op string, fn func(map[string]Task, int64) er
 		if err != nil {
 			return nil, err
 		}
-	} else if c.RepeatRule == nil && (completionChanged || contains([]string{"create-node", "update", "tags", "reparent", "delete"}, op)) {
+	} else if c.RepeatRule == nil && (completionChanged || contains([]string{"create-node", "split", "update", "tags", "reparent", "delete"}, op)) {
 		if err = e.refreshDailyTemplateTx(tx, m); err != nil {
 			return nil, err
 		}
+	}
+	if err = e.applyReminderRuleTx(tx, c, m, old, op); err != nil {
+		return nil, err
 	}
 	if root, ok := m[c.RootID]; ok {
 		if err = syncReminder(tx, root, now); err != nil {
@@ -682,6 +773,18 @@ func (e *Engine) mutate(c Command, op string, fn func(map[string]Task, int64) er
 		}
 	} else {
 		if _, err = tx.Exec("UPDATE notification_jobs SET state='cancelled' WHERE source_type='task' AND source_id=? AND state='pending'", c.RootID); err != nil {
+			return nil, err
+		}
+	}
+	if err = e.calendarMutationTx(tx, c, op, old, m); err != nil {
+		return nil, err
+	}
+	if c.Details != nil {
+		t, ok := m[c.ID]
+		if !ok || !contains([]string{"create", "create-node", "update"}, op) {
+			return nil, fail("VALIDATION_ERROR", "此操作不能更新任务详情")
+		}
+		if err = saveDetailsTx(tx, t, *c.Details, now); err != nil {
 			return nil, err
 		}
 	}

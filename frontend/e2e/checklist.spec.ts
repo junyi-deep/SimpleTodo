@@ -53,7 +53,7 @@ test("加号草稿自动聚焦，空白离开与 Esc 取消，非空离开保存
   await page.getByLabel("搜索当前视图").click();
   await expect(row(page, title)).toBeVisible();
 });
-test("搜索位于最左，统计固定底部，选择右侧仅有三种批量操作", async ({
+test("搜索位于最左，统计固定底部，选择右侧可批量改期、标记状态和标签", async ({
   page,
 }) => {
   await page.goto("/?preview=1");
@@ -68,7 +68,9 @@ test("搜索位于最左，统计固定底部，选择右侧仅有三种批量�
       .boundingBox())!.x,
   );
   await toolbar.getByRole("button", { name: "选择", exact: true }).click();
-  await expect(toolbar.getByRole("button")).toHaveCount(6);
+  await expect(toolbar.getByRole("button")).toHaveCount(8);
+  await expect(toolbar.getByLabel("批量设置标签")).toBeDisabled();
+  await expect(toolbar.getByLabel("批量改期")).toBeDisabled();
   await expect(toolbar.getByLabel("批量完成")).toBeDisabled();
   await page.locator(".root-select").first().check();
   await expect(toolbar.getByLabel("批量完成")).toBeEnabled();
